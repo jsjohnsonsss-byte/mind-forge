@@ -17,9 +17,9 @@
 
   <!-- ======================================================================
        Глобальный перехватчик ошибок — САМЫЙ ПЕРВЫЙ скрипт (строго до type="module").
-       Показывает закрываемый красный диагностический баннер вверху экрана
-       при window.onerror / unhandledrejection и держит скрытый контейнер
-       мягких исчезающих тостов уведомлений внизу.
+       Рисует закрываемый красный диагностический баннер вверху экрана при
+       window.onerror / unhandledrejection (не перекрывает клики по экрану)
+       и держит скрытый контейнер исчезающих тостов уведомлений внизу.
        ====================================================================== -->
   <script>
     (function () {
@@ -212,39 +212,6 @@
   </script>
 
   <link rel="stylesheet" href="styles.css" />
-
-  <!-- Дополнительные стили для новых элементов (плашка сборки, iframe превью) -->
-  <style id="mf-extra-styles">
-    .build-plate {
-      position: fixed;
-      left: 8px;
-      right: 8px;
-      top: calc(env(safe-area-inset-top, 0px) + 56px);
-      z-index: 500;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      padding: 10px 12px;
-      background: #3A1418;
-      border: 1px solid #7E2B33;
-      border-radius: 12px;
-      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
-    }
-
-    .build-plate-text {
-      flex: 1 1 auto;
-      font-size: 13px;
-      color: #FFD3D3;
-    }
-
-    .preview-iframe {
-      flex: 1 1 auto;
-      width: 100%;
-      min-height: 0;
-      border: 0;
-      background: #0B0D12;
-    }
-  </style>
 </head>
 
 <body>
@@ -255,7 +222,7 @@
   </noscript>
 
   <!-- ======================================================================
-       КАРКАС ПРИЛОЖЕНИЯ: строгий вертикальный Flex — шапка, активный вид,
+       КАРКАС ПРИЛОЖЕНИЯ: жёсткий вертикальный Flex — шапка, активный вид,
        нижняя навигация. Лента сообщений никогда не перекрывается панелями.
        ====================================================================== -->
   <div id="app-shell" class="app-shell">
@@ -267,13 +234,14 @@
       <div id="header-project-info" class="header-project-info">
         <span id="project-name" class="project-name">Проект не выбран</span>
         <span id="project-platform-badge" class="platform-badge" data-platform="none">—</span>
+        <button id="btn-branch-switcher" class="branch-switch-btn" type="button" title="Переключение ветки main / dev">main ▾</button>
       </div>
 
       <div class="header-actions">
-        <button id="btn-run-preview" class="icon-btn" aria-label="Локальный предпросмотр проекта" title="▶ Запустить здесь (Превью)">▶</button>
+        <button id="btn-run-preview" class="icon-btn" aria-label="Локальный превью проекта" title="▶ Мгновенный локальный превью">▶</button>
         <button id="btn-memory-drawer" class="icon-btn" aria-label="Память проекта" title="🧠 Память проекта: ARCHITECTURE.md / DEVLOG.md / .ai-rules.md">🧠</button>
-        <button id="btn-export-codex" class="icon-btn" aria-label="Экспорт книги проекта" title="📚 Экспорт «Книги проекта / Мастер-архива» (PROJECT_CODEX.md)">📚</button>
-        <button id="btn-open-mind-constructor" class="icon-btn" aria-label="Конструктор Умов и настроек" title="🎛 Конструктор Умов и настроек">🎛</button>
+        <button id="btn-export-codex" class="icon-btn" aria-label="Книга проекта" title="📚 «Книга проекта / Мастер-Архив» (PROJECT_CODEX.md)">📚</button>
+        <button id="btn-open-mind-constructor" class="icon-btn" aria-label="Конструктор Умов и Пульт" title="🎛 Конструктор Умов и Пульт">🎛</button>
         <button id="btn-github-pages" class="icon-btn" aria-label="GitHub Pages" title="🌐 Живая ссылка GitHub Pages">🌐</button>
       </div>
     </header>
@@ -301,8 +269,8 @@
         </div>
 
         <div id="new-chat-menu" class="popover-menu" hidden>
-          <button id="btn-new-chat-clean" class="popover-item" type="button">🧾 Начать с чистого листа</button>
-          <button id="btn-new-chat-carry" class="popover-item" type="button">🧠 С переносом выжимки текущего чата</button>
+          <button id="btn-new-chat-clean" class="popover-item" type="button">🧾 Начать с чистого листа (по .md памяти)</button>
+          <button id="btn-new-chat-carry" class="popover-item" type="button">🧠 Перенести краткую выжимку итогов</button>
         </div>
       </section>
 
@@ -337,8 +305,8 @@
             <div class="welcome-emoji" aria-hidden="true">🔨</div>
             <h2 class="welcome-title">Добро пожаловать в MindForge</h2>
             <p class="welcome-text">
-              Автономная студия разработки прямо на вашем смартфоне. Выберите проект
-              в разделе «Проекты» или создайте новый — и начните диалог с Умами студии.
+              Автономная студия разработки прямо на вашем смартфоне. Запустите
+              Мастер-путеводитель — он настроит ключ, репозиторий и Паспорт проекта.
             </p>
             <button id="btn-start-guide" class="btn btn-primary" type="button">🚀 Запустить Мастер-путеводитель</button>
           </div>
@@ -403,15 +371,16 @@
           <button id="btn-expand-editor" class="icon-btn btn-expand" type="button" title="Развернуть полноэкранный редактор" aria-label="Развернуть редактор">⛶</button>
         </div>
 
-        <!-- Ряд кнопок СТРОКО ПОД полем ввода -->
+        <!-- Ряд кнопок СТРОГО ПОД полем ввода -->
         <div id="input-actions" class="input-actions">
           <button id="btn-attach-files" class="btn btn-ghost" type="button">＋ Файлы</button>
-          <div id="expense-counter" class="expense-counter" title="Расходы: текущая комната · общий итог по проекту (нажмите — журнал чеков)">
+          <div id="expense-counter" class="expense-counter" role="button" tabindex="0" title="Расходы: текущая комната · общий итог. Нажмите — Журнал чеков">
             <span id="expense-room" class="expense-room">0.00 ₽</span>
             <span class="expense-sep" aria-hidden="true">·</span>
             <span id="expense-total" class="expense-total">0.00 ₽</span>
           </div>
           <button id="btn-send" class="btn btn-primary btn-send" type="button">Отправить ➤</button>
+          <button id="btn-queue-offline" class="btn btn-secondary" type="button" hidden>📥 В очередь</button>
           <button id="btn-stop" class="btn btn-danger" type="button" hidden>■ Стоп</button>
         </div>
 
@@ -424,7 +393,7 @@
     <section id="view-minds" class="view" hidden aria-label="Экран Умов и Ключей"></section>
     <section id="view-projects" class="view" hidden aria-label="Экран проектов"></section>
 
-    <!-- ======================= Нижняя панель навигации ======================= -->
+    <!-- ======================= Нижняя навигация ======================= -->
     <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="Основная навигация">
       <button id="nav-tab-chat" class="nav-tab active" data-view="chat" role="tab" aria-selected="true" type="button">
         <span class="nav-icon" aria-hidden="true">💬</span><span class="nav-label">Чат</span>
@@ -464,6 +433,7 @@
         <button id="drawer-item-files" class="drawer-item" type="button">📁 Файлы</button>
         <button id="drawer-item-memory" class="drawer-item" type="button">🧠 Память проекта</button>
         <button id="drawer-item-codex" class="drawer-item" type="button">📚 Книга проекта</button>
+        <button id="drawer-item-receipts" class="drawer-item" type="button">🧾 Журнал чеков</button>
         <button id="drawer-item-pages" class="drawer-item" type="button">🌐 GitHub Pages</button>
         <button id="drawer-item-settings" class="drawer-item" type="button">⚙️ Настройки</button>
         <button id="drawer-item-about" class="drawer-item" type="button">ℹ️ О MindForge</button>
@@ -487,11 +457,37 @@
     </div>
   </div>
 
-  <!-- Конструктор Умов и настроек -->
+  <!-- Локальный X-Ray предпросмотр игры -->
+  <div id="modal-preview" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Локальный X-Ray предпросмотр">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 class="modal-title">▶ X-Ray предпросмотр</h2>
+        <button id="btn-preview-console" class="btn btn-ghost btn-mini" type="button" title="Открыть консоль">📟</button>
+        <button id="btn-preview-reload" class="btn btn-ghost btn-mini" type="button" title="Перезапустить превью">🔄</button>
+        <button id="btn-preview-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="modal-body modal-body-flush preview-body">
+        <iframe id="preview-iframe" class="preview-iframe" title="Предпросмотр проекта"></iframe>
+        <div id="preview-error-btn-host" class="preview-error-host" hidden>
+          <button id="btn-preview-to-doctor" class="btn btn-danger" type="button">🧺 Передать ошибку Доктору</button>
+        </div>
+      </div>
+      <div id="preview-console" class="preview-console" hidden>
+        <div class="preview-console-header">
+          <span class="code-lang">📟 Консоль превью</span>
+          <button id="btn-preview-console-clear" class="btn btn-ghost btn-mini" type="button">Очистить</button>
+          <button id="btn-preview-console-close" class="btn btn-ghost btn-mini" type="button">Скрыть</button>
+        </div>
+        <pre id="preview-console-output" class="preview-console-output"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Конструктор Умов и Пульт -->
   <div id="modal-mind-constructor" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="mind-constructor-modal-title">
     <div class="modal">
       <header class="modal-header">
-        <h2 id="mind-constructor-modal-title" class="modal-title">🎛 Конструктор Умов и настроек</h2>
+        <h2 id="mind-constructor-modal-title" class="modal-title">🎛 Конструктор Умов и Пульт</h2>
         <button id="btn-mind-constructor-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
       <div id="mind-constructor-content" class="modal-body v-form">
@@ -500,7 +496,7 @@
     </div>
   </div>
 
-  <!-- Шторка памяти проекта (ARCHITECTURE.md / DEVLOG.md / .ai-rules.md) -->
+  <!-- Шторка памяти проекта -->
   <div id="modal-memory-drawer" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="memory-modal-title">
     <div class="modal">
       <header class="modal-header">
@@ -520,7 +516,7 @@
     </div>
   </div>
 
-  <!-- Книга проекта / Мастер-архив (PROJECT_CODEX.md) -->
+  <!-- Книга проекта / Мастер-архив -->
   <div id="modal-codex" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="codex-modal-title">
     <div class="modal">
       <header class="modal-header">
@@ -538,16 +534,15 @@
     </div>
   </div>
 
-  <!-- Локальный предпросмотр проекта (iframe) -->
-  <div id="modal-preview" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Локальный предпросмотр проекта">
+  <!-- Журнал чеков -->
+  <div id="modal-receipts" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="receipts-modal-title">
     <div class="modal">
       <header class="modal-header">
-        <h2 class="modal-title">▶ Локальный предпросмотр</h2>
-        <button id="btn-preview-reload" class="btn btn-ghost btn-mini" type="button" title="Перезапустить превью">🔄</button>
-        <button id="btn-preview-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+        <h2 id="receipts-modal-title" class="modal-title">🧾 Журнал чеков по запросам</h2>
+        <button id="btn-receipts-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
-      <div class="modal-body modal-body-flush">
-        <iframe id="preview-iframe" class="preview-iframe" title="Предпросмотр проекта"></iframe>
+      <div id="receipts-body" class="modal-body v-form">
+        <!-- Наполняется модулем modals.js -->
       </div>
     </div>
   </div>
@@ -560,7 +555,7 @@
         <button id="btn-crash-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
       <div id="crash-recovery-body" class="modal-body v-form">
-        <!-- Заполняется контроллером app.js при обнаружении горячего слота -->
+        <!-- Заполняется контроллером app.js -->
       </div>
     </div>
   </div>
