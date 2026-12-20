@@ -5,9 +5,10 @@
      1. ДО обращения к IndexedDB и сети: обработчики кликов на все 4 нижние
         вкладки, меню ☰, 4 комнаты и кнопки шапки — каждый блок в независимом
         try/catch с выводом ошибки в закрываемый красный баннер.
-     2. Сброс зависших статусов запросов (resetStuckStatuses), восстановление
-        недописанных черновиков (checkStreamDraft) и сканирование аварийных
-        «горячих слотов» (listCrashSlots) с предложением восстановления.
+     2. Сброс зависших статусов запросов (clearStaleRunningStates →
+        resetStuckStatuses), восстановление недописанных черновиков
+        (checkStreamDraft) и сканирование аварийных «горячих слотов»
+        (listCrashSlots) с предложением восстановления.
      3. Фоновый наблюдатель сборок GitHub Actions: после каждого коммита
         (событие 'mindforge:commit') проверяет статус каждые 12 секунд,
         ставится на паузу при сворачивании и проверяет при возврате.
@@ -31,6 +32,7 @@ import { initSettingsUI } from './settings-ui.js';
 
 import {
   resetStuckStatuses,
+  clearStaleRunningStates,
   listCrashSlots,
   clearCrashSlot,
   getKeyProfile,
@@ -68,7 +70,7 @@ function toast(message, type = 'info', timeout) {
   }
 }
 
-/** Элемент-хелпер для динамических блоков восстановления. */
+/** Локальный хелпер для динамических блоков восстановления. */
 function h(tag, attrs = {}, children = []) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -182,7 +184,7 @@ function bindHeaderButtons() {
 
 async function clearStaleRunningStates() {
   // 1. Все сессии с не-idle статусом → 'idle', флаги streaming сняты
-  const fixed = await resetStuckStatuses();
+  const fixed = await clearStaleRunningStates();
 
   // 2. Восстановление недописанного черновика в активной комнате
   let draftRestored = false;
@@ -233,8 +235,7 @@ function showCrashRecoveryDialog(slot, totalSlots) {
   body.innerHTML = '';
 
   const preview = String(slot.text || '');
-  const previewText =
-    preview.length > 400 ? `${preview.slice(0, 400)}…` : preview;
+  const previewText = preview.length > 400 ? `${preview.slice(0, 400)}…` : preview;
   const kindLabel =
     slot.meta && slot.meta.kind === 'push'
       ? 'перед пушем файлов в GitHub'
@@ -267,36 +268,38 @@ function showCrashRecoveryDialog(slot, totalSlots) {
 
   const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;' });
 
-  const restoreBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary',
-    text: '♻️ Восстановить в поле ввода',
-    onclick: async () => {
-      const room = (slot.meta && slot.meta.room) || 'direct';
-      try {
-        await setChatRoom(room);
-      } catch {
-        /* комната может быть недоступна — вставляем в текущую */
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '♻️ Восстановить в поле ввода',
+      onclick: async () => {
+        const room = (slot.meta && slot.meta.room) || 'direct';
+        try {
+          await setChatRoom(room);
+        } catch {
+          /* комната может быть недоступна — вставляем в текущую */
+        }
+        insertTextIntoInput(String(slot.text || ''));
+        await clearCrashSlot(slot.projectId).catch(() => {});
+        modal.hidden = true;
+        toast('Несохранённый текст восстановлен в поле ввода', 'success');
       }
-      insertTextIntoInput(String(slot.text || ''));
-      await clearCrashSlot(slot.projectId).catch(() => {});
-      modal.hidden = true;
-      toast('Несохранённый текст восстановлен в поле ввода', 'success');
-    }
-  });
-  actions.appendChild(restoreBtn);
+    })
+  );
 
-  const discardBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-danger-soft',
-    text: '🗑 Удалить слот',
-    onclick: async () => {
-      await clearCrashSlot(slot.projectId).catch(() => {});
-      modal.hidden = true;
-      toast('Аварийный слот удалён', 'info');
-    }
-  });
-  actions.appendChild(discardBtn);
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-danger-soft',
+      text: '🗑 Удалить слот',
+      onclick: async () => {
+        await clearCrashSlot(slot.projectId).catch(() => {});
+        modal.hidden = true;
+        toast('Аварийный слот удалён', 'info');
+      }
+    })
+  );
 
   body.appendChild(actions);
   modal.hidden = false;
@@ -560,9 +563,13 @@ function handleFatalStartup(error) {
 }
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', () => {
-    initApp().catch(handleFatalStartup);
-  }, { once: true });
+  document.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      initApp().catch(handleFatalStartup);
+    },
+    { once: true }
+  );
 } else {
   initApp().catch(handleFatalStartup);
 }
