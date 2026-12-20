@@ -5,10 +5,10 @@
      1. ДО обращения к IndexedDB и сети: обработчики кликов на все 4 нижние
         вкладки, меню ☰, 4 комнаты и кнопки шапки — каждый блок в независимом
         try/catch с выводом ошибки в закрываемый красный баннер.
-     2. Сброс зависших статусов запросов (clearStaleRunningStates →
-        resetStuckStatuses), восстановление недописанных черновиков
-        (checkStreamDraft) и сканирование аварийных «горячих слотов»
-        (listCrashSlots) с предложением восстановления.
+     2. Сброс зависших статусов запросов (resetStuckStatuses из db.js),
+        восстановление недописанных черновиков (checkStreamDraft) и
+        сканирование аварийных «горячих слотов» (listCrashSlots) с
+        предложением восстановления.
      3. Фоновый наблюдатель сборок GitHub Actions: после каждого коммита
         (событие 'mindforge:commit') проверяет статус каждые 12 секунд,
         ставится на паузу при сворачивании и проверяет при возврате.
@@ -32,7 +32,6 @@ import { initSettingsUI } from './settings-ui.js';
 
 import {
   resetStuckStatuses,
-  clearStaleRunningStates,
   listCrashSlots,
   clearCrashSlot,
   getKeyProfile,
@@ -184,7 +183,7 @@ function bindHeaderButtons() {
 
 async function clearStaleRunningStates() {
   // 1. Все сессии с не-idle статусом → 'idle', флаги streaming сняты
-  const fixed = await clearStaleRunningStates();
+  const fixed = await resetStuckStatuses();
 
   // 2. Восстановление недописанного черновика в активной комнате
   let draftRestored = false;
