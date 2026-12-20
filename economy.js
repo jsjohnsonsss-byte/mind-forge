@@ -1,19 +1,19 @@
 /* =========================================================================
-   economy.js — система контроля бюджета, валют, кастомных тарифов,
-   «Корзины контекста» и датчика перегруза
+   economy.js — валютный калькулятор, 4 кастомных тарифа, «Корзина
+   контекста», датчик перегруза и Журнал чеков
    -------------------------------------------------------------------------
-   • Валюты (RUB ₽, USD $, EUR €) с ручным курсом или режимом
-     «Цены в рублях» (по умолчанию для AITUNNEL / Polza AI).
-   • 4 полностью кастомных тарифа (econom, expert, pro, master): ID модели,
-     цена входа/выхода за 1M токенов и коэффициент запаса на правки —
-     ручной ввод имеет абсолютный приоритет.
-   • Точный вес файлов в токенах и рублях, смета запроса до «Отправить»
-     и датчик перегруза контекста (по умолчанию порог 20 000 токенов).
-   • Раздельный учёт расходов по 4 комнатам + общий итог проекта.
+   • Валюты (RUB ₽, USD $, EUR €) с ручным курсом; 4 полностью
+     редактируемых тарифа с абсолютным приоритетом ручного ввода.
+   • Точный вес файлов корзины в токенах и рублях, Pre-flight прогноз
+     стоимости, датчик перегруза (по умолчанию 20 000 токенов).
+   • Раздельный учёт расходов по 4 ролям + общий счётчик проекта
+     и запись чеков в receipts (кольцо 25).
    ========================================================================= */
 
 import {
   addExpense,
+  addReceipt,
+  getReceipts,
   getActiveKeyId,
   getExpenses,
   getPanelParams,
@@ -43,7 +43,7 @@ const FX_KEY = 'mindforge.economy.fx';
 const PRICES_IN_RUBLES_KEY = 'mindforge.economy.pricesInRubles';
 
 /* =========================================================================
-   1. Утилиты хранения и чисел
+   1. Утилиты
    ========================================================================= */
 
 function readStorage(key, fallback) {
@@ -59,7 +59,7 @@ function writeStorage(key, value) {
   try {
     localStorage.setItem(key, value);
   } catch {
-    /* приватный режим — игнорируем */
+    /* ignore */
   }
 }
 
@@ -82,19 +82,15 @@ export function getCurrency() {
 }
 
 export function setCurrency(code) {
-  if (!CURRENCIES[code]) {
-    throw new Error(`Неизвестная валюта: ${code}`);
-  }
+  if (!CURRENCIES[code]) throw new Error(`Неизвестная валюта: ${code}`);
   writeStorage(CURRENCY_KEY, code);
   return code;
 }
 
 export function getCurrencyMeta(code = null) {
-  const target = code || getCurrency();
-  return CURRENCIES[target] || CURRENCIES.RUB;
+  return CURRENCIES[code || getCurrency()] || CURRENCIES.RUB;
 }
 
-/** Ручные курсы: сколько рублей в 1 USD / 1 EUR. */
 export function getFxRates() {
   const defaults = { USD: 95, EUR: 105 };
   const raw = readStorage(FX_KEY, null);
@@ -111,15 +107,12 @@ export function setFxRates(rates = {}) {
   const merged = { ...getFxRates() };
   for (const code of ['USD', 'EUR']) {
     const value = Number(rates[code]);
-    if (Number.isFinite(value) && value > 0) {
-      merged[code] = value;
-    }
+    if (Number.isFinite(value) && value > 0) merged[code] = value;
   }
   writeStorage(FX_KEY, JSON.stringify(merged));
   return merged;
 }
 
-/** Режим «Цены в рублях» (по умолчанию включён — AITUNNEL / Polza AI). */
 export function isPricesInRubles() {
   return readStorage(PRICES_IN_RUBLES_KEY, '1') === '1';
 }
@@ -128,7 +121,6 @@ export function setPricesInRubles(flag) {
   writeStorage(PRICES_IN_RUBLES_KEY, flag ? '1' : '0');
 }
 
-/** Валюта, в которой заданы цены тарифов. */
 export function getPricingCurrency() {
   return isPricesInRubles() ? 'RUB' : getCurrency();
 }
@@ -138,8 +130,7 @@ export function convertRubTo(amountRub, currency = null) {
   const amount = Number(amountRub) || 0;
   if (target === 'RUB') return round6(amount);
   const rate = toNumber(getFxRates()[target], 0);
-  if (rate <= 0) return round6(amount);
-  return round6(amount / rate);
+  return rate > 0 ? round6(amount / rate) : round6(amount);
 }
 
 export function convertToRub(amount, currency = null) {
@@ -147,8 +138,7 @@ export function convertToRub(amount, currency = null) {
   const value = Number(amount) || 0;
   if (source === 'RUB') return round6(value);
   const rate = toNumber(getFxRates()[source], 0);
-  if (rate <= 0) return round6(value);
-  return round6(value * rate);
+  return rate > 0 ? round6(value * rate) : round6(value);
 }
 
 /* =========================================================================
@@ -159,19 +149,13 @@ export function formatMoney(amount, currency = null) {
   const meta = getCurrencyMeta(currency || getCurrency());
   const value = Number(amount) || 0;
   let text;
-  if (value === 0) {
-    text = '0';
-  } else if (Math.abs(value) >= 1000) {
-    text = Math.round(value).toLocaleString('ru-RU');
-  } else if (Math.abs(value) >= 1) {
-    text = value.toFixed(2);
-  } else {
-    text = value.toFixed(4);
-  }
+  if (value === 0) text = '0';
+  else if (Math.abs(value) >= 1000) text = Math.round(value).toLocaleString('ru-RU');
+  else if (Math.abs(value) >= 1) text = value.toFixed(2);
+  else text = value.toFixed(4);
   return `${text} ${meta.symbol}`;
 }
 
-/** Форматирование стоимости в валюте тарифов с конвертацией для отображения. */
 export function formatCost(amountInPricingCurrency) {
   const display = getCurrency();
   const pricing = getPricingCurrency();
@@ -193,10 +177,6 @@ export function formatTokens(tokens) {
    4. Оценка веса в токенах
    ========================================================================= */
 
-/**
- * Оценка веса текста в токенах: латиница ≈ 4 симв./токен,
- * кириллица ≈ 2.5 симв./токен, прочее ≈ 3 симв./токен.
- */
 export function estimateTokenCount(text) {
   const source = String(text ?? '');
   if (!source) return 0;
@@ -207,13 +187,9 @@ export function estimateTokenCount(text) {
 
   for (let i = 0; i < source.length; i += 1) {
     const code = source.charCodeAt(i);
-    if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
-      latin += 1;
-    } else if (code >= 0x0400 && code <= 0x04ff) {
-      cyrillic += 1;
-    } else {
-      other += 1;
-    }
+    if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)) latin += 1;
+    else if (code >= 0x0400 && code <= 0x04ff) cyrillic += 1;
+    else other += 1;
   }
 
   return Math.max(1, Math.ceil(latin / 4 + cyrillic / 2.5 + other / 3));
@@ -224,15 +200,12 @@ export function estimateHistoryTokens(messages) {
   let total = 0;
   for (const message of messages) {
     total += estimateTokenCount(message && message.content);
-    total += 4; // служебные токены на каждое сообщение
+    total += 4;
   }
   return total;
 }
 
-/**
- * Точный вес файла для «Корзины контекста»: токены + стоимость входа.
- * Возвращает { tokens, tokensFormatted, cost, costFormatted }.
- */
+/** Точный вес файла: токены + стоимость входа. */
 export function estimateFileWeight(fileText, tariff = null) {
   const tokens = estimateTokenCount(fileText);
   const inputPrice = toNumber(tariff && tariff.inputPrice, 0);
@@ -245,7 +218,7 @@ export function estimateFileWeight(fileText, tariff = null) {
   };
 }
 
-/** Плашки-чипы «Корзины контекста»: path · 4.2k · 1.1 ₽. */
+/** Плашки-чипы корзины: path · 4.2k · 1.1 ₽ */
 export function buildContextBasketChips(files = [], tariff = null) {
   const list = Array.isArray(files) ? files : [];
   let totalTokens = 0;
@@ -277,10 +250,6 @@ export function buildContextBasketChips(files = [], tariff = null) {
    5. Тарифы
    ========================================================================= */
 
-/**
- * Разрешение тарифа с абсолютным приоритетом ручного ввода:
- * значения, введённые пользователем в профиле ключа, не перезаписываются.
- */
 export async function resolveTariff(keyId = null, tariffId = 'econom') {
   const safeTariffId = TARIFF_IDS.includes(tariffId) ? tariffId : 'econom';
   const activeKey = keyId || getActiveKeyId();
@@ -313,7 +282,6 @@ export async function getTariffStrip(keyId = null) {
   return strip;
 }
 
-/** Сохранение тарифа: передаются только введённые пользователем поля. */
 export async function saveTariffValues(keyId, tariffId, values = {}) {
   const patch = {};
   if (values.label !== undefined) patch.label = String(values.label);
@@ -324,35 +292,27 @@ export async function saveTariffValues(keyId, tariffId, values = {}) {
   return saveTariff(keyId, tariffId, patch);
 }
 
-/** Стоимость запроса по тарифу (цены за 1M токенов × коэффициент запаса). */
 export function calculateTokensCost(tokensIn, tokensOut, tariff = null) {
   const inputPrice = toNumber(tariff && tariff.inputPrice, 0);
   const outputPrice = toNumber(tariff && tariff.outputPrice, 0);
   const coefficient = toNumber(tariff && tariff.coefficient, 1);
-
   const inputPart = ((Number(tokensIn) || 0) / 1e6) * inputPrice;
   const outputPart = ((Number(tokensOut) || 0) / 1e6) * outputPrice;
-
   return round6((inputPart + outputPart) * coefficient);
 }
 
 /* =========================================================================
-   6. Смета запроса и датчик перегруза контекста
+   6. Смета запроса и датчик перегруза
    ========================================================================= */
 
-/** Прогноз длины ответа модели (~35% от входа с разумными границами). */
 export function estimateOutputForecast(inputTokens) {
   const base = Math.round((Number(inputTokens) || 0) * 0.35);
   return Math.max(200, Math.min(4000, base));
 }
 
-/**
- * Полная смета до нажатия «Отправить»: системный промпт + Паспорт проекта +
- * история ветки + прикреплённые файлы + прогноз выхода.
- */
 export function estimateRequestCost(parts = {}, tariff = null) {
   const historyText = Array.isArray(parts.messages)
-    ? parts.messages.map((message) => (message && message.content) || '').join('\n')
+    ? parts.messages.map((m) => (m && m.content) || '').join('\n')
     : String(parts.history || '');
 
   const sections = [
@@ -381,13 +341,9 @@ export function estimateRequestCost(parts = {}, tariff = null) {
   };
 }
 
-/** Порог перегруза: токены (>=100), доля окна (0–1) или значение по умолчанию. */
 export function resolveOverloadThreshold(panel = null) {
   const raw = panel ? Number(panel.overloadThreshold) : NaN;
-
-  if (Number.isFinite(raw) && raw >= 100) {
-    return Math.round(raw);
-  }
+  if (Number.isFinite(raw) && raw >= 100) return Math.round(raw);
   if (Number.isFinite(raw) && raw > 0 && raw < 1) {
     const contextWindow = toNumber(panel.contextWindow, 128000);
     return Math.max(1000, Math.round(contextWindow * raw));
@@ -399,19 +355,16 @@ export async function getOverloadThreshold(keyId = null) {
   const activeKey = keyId || getActiveKeyId();
   if (!activeKey) return DEFAULT_OVERLOAD_THRESHOLD;
   try {
-    const panel = await getPanelParams(activeKey);
-    return resolveOverloadThreshold(panel);
+    return resolveOverloadThreshold(await getPanelParams(activeKey));
   } catch {
     return DEFAULT_OVERLOAD_THRESHOLD;
   }
 }
 
-/** Датчик перегруза контекста: сравнение входных токенов с порогом. */
 export function checkContextOverload(inputTokens, panel = null) {
   const threshold = resolveOverloadThreshold(panel);
   const tokens = Number(inputTokens) || 0;
   const percent = threshold > 0 ? Math.round((tokens / threshold) * 100) : 0;
-
   return {
     threshold,
     inputTokens: tokens,
@@ -421,7 +374,6 @@ export function checkContextOverload(inputTokens, panel = null) {
   };
 }
 
-/** Компактная сводка для строки Pre-flight в интерфейсе. */
 export function buildPreflightSummary(estimate, overload) {
   return {
     cost: estimate ? estimate.costFormatted : formatCost(0),
@@ -433,12 +385,12 @@ export function buildPreflightSummary(estimate, overload) {
 }
 
 /* =========================================================================
-   7. Раздельный учёт расходов по ролям + общий итог
+   7. Учёт расходов + Журнал чеков
    ========================================================================= */
 
 /**
- * Фиксация расхода: токены и деньги по комнате + общий итог проекта.
- * usage: { tokensIn, tokensOut, cost?, tariff?, requests? }
+ * Фиксация расхода: комнаты + общий итог + чек в receipts.
+ * usage: { tokensIn, tokensOut, cost?, tariff?, requests?, model? }
  */
 export async function recordUsage(projectId, room, usage = {}, options = {}) {
   if (!ROOM_IDS.includes(room)) {
@@ -447,10 +399,10 @@ export async function recordUsage(projectId, room, usage = {}, options = {}) {
 
   const tokensIn = Math.max(0, Math.round(Number(usage.tokensIn) || 0));
   const tokensOut = Math.max(0, Math.round(Number(usage.tokensOut) || 0));
+  const tariff = usage.tariff || options.tariff || null;
 
   let cost = Number(usage.cost);
   if (!Number.isFinite(cost)) {
-    const tariff = usage.tariff || options.tariff || null;
     cost = tariff ? calculateTokensCost(tokensIn, tokensOut, tariff) : 0;
   }
   cost = round6(Math.max(0, cost));
@@ -461,6 +413,20 @@ export async function recordUsage(projectId, room, usage = {}, options = {}) {
     cost,
     requests: Math.max(1, Math.round(Number(usage.requests) || 1))
   });
+
+  try {
+    await addReceipt(projectId, {
+      room,
+      model: String(usage.model || (tariff && tariff.modelId) || ''),
+      tariffLabel: String((tariff && tariff.label) || ''),
+      tokensIn,
+      tokensOut,
+      cost,
+      currency: getCurrency()
+    });
+  } catch {
+    /* журнал чеков не должен ломать учёт расходов */
+  }
 
   return {
     projectId,
@@ -473,10 +439,6 @@ export async function recordUsage(projectId, room, usage = {}, options = {}) {
   };
 }
 
-/**
- * Независимая статистика токенов и денег для каждой из 4 комнат
- * + общий суммарный расход по всему проекту.
- */
 export async function getExpenseSummary(projectId) {
   const expenses = await getExpenses(projectId);
   if (!expenses) return null;
@@ -494,7 +456,6 @@ export async function getExpenseSummary(projectId) {
   }
 
   const totalData = expenses.total || { tokensIn: 0, tokensOut: 0, requests: 0, cost: 0 };
-
   return {
     rooms,
     total: {
@@ -509,19 +470,35 @@ export async function getExpenseSummary(projectId) {
   };
 }
 
-/** Сводка расходов текущей комнаты и общий итог для кнопки в зоне ввода. */
 export function formatExpenseCounters(summary, room) {
-  if (!summary) {
-    return { room: formatCost(0), total: formatCost(0) };
-  }
+  if (!summary) return { room: formatCost(0), total: formatCost(0) };
   const roomData = summary.rooms[room] || { costFormatted: formatCost(0) };
-  return {
-    room: roomData.costFormatted,
-    total: summary.total.costFormatted
-  };
+  return { room: roomData.costFormatted, total: summary.total.costFormatted };
 }
 
-/** Полный снимок экономических настроек для экрана «Умы и Ключи». */
+/* =========================================================================
+   8. Журнал чеков (последние 25)
+   ========================================================================= */
+
+export async function getProjectReceipts(projectId) {
+  const receipts = await getReceipts(projectId);
+  return receipts.map((receipt) => ({
+    ...receipt,
+    costFormatted: formatMoney(receipt.cost, receipt.currency || getCurrency())
+  }));
+}
+
+export function formatReceiptTable(receipts = []) {
+  const rows = ['Время | Роль | Модель | Вход/Выход | Цена'];
+  for (const receipt of receipts) {
+    const time = String(receipt.createdAt || '').slice(11, 16) || '—';
+    rows.push(
+      `${time} | ${receipt.room} | ${receipt.model ? String(receipt.model).slice(0, 24) : '—'} | ${formatTokens(receipt.tokensIn)}/${formatTokens(receipt.tokensOut)} | ${receipt.costFormatted || formatMoney(receipt.cost)}`
+    );
+  }
+  return rows.join('\n');
+}
+
 export function getEconomySettings() {
   return {
     currency: getCurrency(),
