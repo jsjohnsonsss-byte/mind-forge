@@ -26,26 +26,28 @@ jobs:
           distribution: "temurin"
           java-version: "17"
 
-      - name: Build web assets (www)
+      - name: Prepare web assets (www)
         shell: bash
         run: |
           shopt -s nullglob
           rm -rf www
           mkdir -p www
 
+          # Корневые веб-ресурсы приложения
           root_files=(*.html *.css *.js)
           if [ ${#root_files[@]} -gt 0 ]; then
             cp -v "${root_files[@]}" www/
           fi
 
-          for dir in assets public icons; do
+          # Ресурсные папки (включая libs/ со сторонними библиотеками)
+          for dir in assets libs public icons; do
             if [ -d "$dir" ]; then
               cp -r "$dir" www/
             fi
           done
 
           echo "::group::www contents"
-          ls -la www
+          find www -maxdepth 3 -type f | sort
           echo "::endgroup::"
 
       - name: Install dependencies
