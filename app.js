@@ -7,13 +7,17 @@
         try/catch с выводом ошибки в закрываемый красный баннер.
      2. Сброс зависших статусов запросов (resetStuckStatuses из db.js),
         восстановление недописанных черновиков (checkStreamDraft) и
-        сканирование аварийных «горячих слотов» (listCrashSlots) с
-        предложением восстановления.
+        сканирование аварийных «горячих слотов» (listCrashSlots).
      3. Фоновый наблюдатель сборок GitHub Actions: после каждого коммита
-        (событие 'mindforge:commit') проверяет статус каждые 12 секунд,
-        ставится на паузу при сворачивании и проверяет при возврате.
-        Успех → тост «✅ Сборка готова!»; падение → плашка
-        «❌ Сборка упала — разобрать у Доктора».
+        (событие 'mindforge:commit') проверяет статус каждые 12 секунд.
+        Успех → «✅ Сборка готова!»; падение → плашка «❌ Сборка упала».
+   -------------------------------------------------------------------------
+   ЗАЩИТА ОТ ДУБЛЕЙ РЕНДЕРА: событие 'mindforge:view-change' отправляется
+   ровно один раз на клик по вкладке. Аварийный обработчик в этом файле
+   отправляет событие ТОЛЬКО если движок чата не загрузился; при нормальной
+   работе событие шлёт chat-ui (switchView). Раньше событие уходило дважды,
+   и два одновременных асинхронных рендера добавляли список проектов/файлов
+   по два раза.
    ========================================================================= */
 
 import {
@@ -26,7 +30,7 @@ import {
   openDoctorWithCrashLog
 } from './chat-ui.js';
 
-import { initModals, bindDrawerMenu, renderProjectsView } from './modals.js';
+import { initModals, bindDrawerMenu } from './modals.js';
 import { initOnboarding } from './onboarding.js';
 import { initSettingsUI } from './settings-ui.js';
 
@@ -97,7 +101,45 @@ function h(tag, attrs = {}, children = []) {
   return el;
 }
 
-/** Навешивание обработчиков кликов на 4 нижние вкладки (до любых данных). */
+/* =========================================================================
+   2. Нижние вкладки: мгновенная визуальная реакция БЕЗ дубля события
+   ========================================================================= */
+
+/**
+ * Флаг: движок чата успешно инициализирован и сам отправляет
+ * 'mindforge:view-change' через switchView(). Аварийный обработчик ниже
+ * отправляет событие только при false — иначе вкладки рендерились дважды.
+ */
+let chatUiActive = false;
+
+/** Мгновенная переключение видимости вкладок (без сетевых вызовов). */
+function applyViewVisibility(view, nav) {
+  if (nav) {
+    nav.querySelectorAll('.nav-tab').forEach((t) => {
+      const isActive = t.getAttribute('data-view') === view;
+      t.classList.toggle('active', isActive);
+      t.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+  }
+
+  const viewIds = {
+    chat: 'view-chat',
+    files: 'view-files',
+    minds: 'view-minds',
+    projects: 'view-projects'
+  };
+  for (const [name, id] of Object.entries(viewIds)) {
+    const el = document.getElementById(id);
+    if (el) el.hidden = name !== view;
+  }
+}
+
+/**
+ * Аварийная привязка нижних вкладок (ДО любых данных): визуальное
+ * переключение выполняется всегда, а событие рендера отправляется только
+ * если движок чата не активен — иначе событие дублировалось и списки
+ * «Проекты» и «Файлы» рендерились дважды.
+ */
 function bindBottomNav() {
   const nav = document.getElementById('bottom-nav');
   if (!nav) throw new Error('Элемент #bottom-nav не найден в index.html');
@@ -108,26 +150,14 @@ function bindBottomNav() {
     const view = tab.getAttribute('data-view');
     if (!['chat', 'files', 'minds', 'projects'].includes(view)) return;
 
-    nav.querySelectorAll('.nav-tab').forEach((t) => {
-      const isActive = t.getAttribute('data-view') === view;
-      t.classList.toggle('active', isActive);
-      t.setAttribute('aria-selected', isActive ? 'true' : 'false');
-    });
+    applyViewVisibility(view, nav);
 
-    const viewIds = {
-      chat: 'view-chat',
-      files: 'view-files',
-      minds: 'view-minds',
-      projects: 'view-projects'
-    };
-    for (const [name, id] of Object.entries(viewIds)) {
-      const el = document.getElementById(id);
-      if (el) el.hidden = name !== view;
+    // Единая точка отправки: при живом chat-ui событие шлёт его switchView().
+    if (!chatUiActive) {
+      window.dispatchEvent(
+        new CustomEvent('mindforge:view-change', { detail: { view } })
+      );
     }
-
-    window.dispatchEvent(
-      new CustomEvent('mindforge:view-change', { detail: { view } })
-    );
   });
 }
 
@@ -178,7 +208,7 @@ function bindHeaderButtons() {
 }
 
 /* =========================================================================
-   2. Сброс зависших статусов и восстановление после аварии
+   3. Сброс зависших статусов и восстановление после аварии
    ========================================================================= */
 
 async function clearStaleRunningStates() {
@@ -312,7 +342,7 @@ function showCrashRecoveryDialog(slot, totalSlots) {
 }
 
 /* =========================================================================
-   3. Фоновый наблюдатель сборок GitHub Actions
+   4. Фоновый наблюдатель сборок GitHub Actions
    ========================================================================= */
 
 let buildWatcher = null;
@@ -427,7 +457,7 @@ async function startBuildWatcherForActiveProject() {
 }
 
 /* =========================================================================
-   4. Сервисные слушатели
+   5. Сервисные слушатели
    ========================================================================= */
 
 function bindServiceListeners() {
@@ -482,7 +512,7 @@ function bindServiceListeners() {
 }
 
 /* =========================================================================
-   5. initApp — главный стартовый цикл
+   6. initApp — главный стартовый цикл
    ========================================================================= */
 
 export async function initApp() {
@@ -493,7 +523,9 @@ export async function initApp() {
   safeBind('Меню ☰ и шапка чата', bindDrawerMenu);
 
   /* ---- Этап 2: инициализация модулей (локальная привязка слушателей) ---- */
-  safeBind('Движок чата', initChatUI);
+  // Результат инициализации движка чата определяет, кто отправляет
+  // событие 'mindforge:view-change' (см. bindBottomNav выше).
+  chatUiActive = safeBind('Движок чата', initChatUI);
   safeBind('Модальные окна (Файлы, Память, Кодекс, Проекты, Превью, Чеки)', initModals);
   safeBind('Мастер-путеводитель', initOnboarding);
   safeBind('Конструктор Умов и настройки', initSettingsUI);
@@ -512,11 +544,11 @@ export async function initApp() {
     console.warn('[MindForge] первичная загрузка чата:', error);
   }
 
-  try {
-    await renderProjectsView();
-  } catch (error) {
-    console.warn('[MindForge] первичный рендер проектов:', error);
-  }
+  // ВНИМАНИЕ: стартового renderProjectsView() здесь намеренно нет.
+  // Вкладка «Проекты» скрыта при запуске и рендерится при первом открытии
+  // через штатный слушатель 'mindforge:view-change' в modals.js —
+  // ровно один раз. Ранний рендер в скрытый вид давал лишнюю работу
+  // и участвовал в дублях.
 
   /* ---- Этап 5: сервисные слушатели и наблюдатель сборок ---- */
   safeBind('Сервисные слушатели (online/offline/visibility/коммиты)', bindServiceListeners);
@@ -548,7 +580,7 @@ export async function initApp() {
 }
 
 /* =========================================================================
-   6. Запуск
+   7. Запуск
    ========================================================================= */
 
 function handleFatalStartup(error) {
