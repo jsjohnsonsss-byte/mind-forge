@@ -1,15 +1,14 @@
 /* =========================================================================
-   ai.js — мульти-ролевой AI-шлюз MindForge
+   ai.js — мульти-ролевой AI-шлюз с «Конструктором Умов», Паспортом
+   проекта, шпаргалками библиотек и потоковым приёмом
    -------------------------------------------------------------------------
-   • Отделяет пользовательский «Образ мышления (Системную роль)» от
-     технического протокола упаковки файлов: в системный промпт подставляется
-     отредактированный пользователем текст роли специалиста + Паспорт проекта
-     (Платформа, Стек, Ключевое ограничение).
-   • Использует streamChatCompletion из net.js с черновиком «на лету»
-     и поддержкой «⚡ Дописать с места обрыва».
-   • Строго изолирует историю при «+ Новый чат (с чистого листа)» (history = []),
-     применяет скользящее окно «Анти-хлам», исключает temperature для
-     рассуждающих моделей (во избежание 400) и читает content и reasoning_content.
+   • Подставляет пользовательский «Образ мышления» роли (theorist,
+     technician, doctor, direct), Паспорт проекта и шпаргалки libs/*.api.md.
+   • Работает через streamChatCompletion из net.js: каждый кусок ответа
+     сохраняется в crash_slot на лету; «⚡ Дописать с места обрыва».
+   • «С чистого листа» — строго пустая история; temperature исключается для
+     рассуждающих моделей (иначе 400); ответ читается из content
+     и reasoning_content.
    ========================================================================= */
 
 import {
@@ -24,6 +23,7 @@ import {
   getKeyProfile,
   getRoleConfig,
   getPanelParams,
+  saveCrashSlot,
   TARIFF_IDS,
   ROOM_IDS
 } from './db.js';
@@ -38,10 +38,9 @@ export const ROLE_LABELS = Object.freeze({
   router: 'Роутер'
 });
 
-/** Модель по умолчанию при пустых полях (без «ругани»). */
+/** Модель по умолчанию для пустых полей (без «ругани»). */
 export const DEFAULT_FALLBACK_MODEL = 'deepseek-v4.1-flash-1017';
 
-/** Параметры Пульта ИИ по умолчанию (расширение DEFAULT_PANEL_PARAMS из db.js). */
 export const PANEL_DEFAULTS = Object.freeze({
   temperature: 0.7,
   maxTokens: 4096,
@@ -71,9 +70,9 @@ export const MIND_PRESETS = Object.freeze({
     roles: ['technician'],
     text: [
       'Ты — старший архитектор мобильных Android-приложений на HTML5, CSS3, Vanilla JS ES6+ и Capacitor v6.',
-      'Твоя задача — проектировать надёжную модульную архитектуру: каждый раздел выносится в отдельный ES6-модуль, без объединения всего в один гигантский файл.',
-      'Ты всегда учитываешь целевую платформу из Паспорта проекта: Android APK, restrictive WebView, безопасные отступы env(safe-area-inset-*), разрешения AndroidManifest.xml и сборку через GitHub Actions (actions/upload-artifact, assembleDebug).',
-      'Ты пишешь полный, готовый к копированию код без сокращений и заглушек, объясняешь решения кратко и по делу, и всегда возвращаешь файлы в строгом протоколе упаковки файлов.'
+      'Проектируй надёжную модульную архитектуру: каждый раздел — отдельный ES6-модуль, без объединения всего в один файл.',
+      'Учитывай целевую платформу из Паспорта проекта: Android APK, ограничения WebView, safe-area-отступы, AndroidManifest.xml и сборку через GitHub Actions.',
+      'Пиши полный, готовый к копированию код без сокращений и заглушек; возвращай файлы в строгом протоколе упаковки файлов.'
     ].join('\n')
   },
   gameDesigner: {
@@ -82,8 +81,8 @@ export const MIND_PRESETS = Object.freeze({
     roles: ['theorist'],
     text: [
       'Ты — геймдизайнер и концептолог мобильных HTML5-игр.',
-      'Ты придумывающих увлекательные игровые циклы, прописываешь ТЗ на механики, уровни, баланс экономики и монетизацию, всегда ориентируясь на мобильный экран и короткие сессии.',
-      'Ты структурируешь идеи в виде готовых блоков «=== ТЗ ДЛЯ ТЕХНИКА ===», чтобы разработчик сразу мог начать кодить без уточнений.'
+      'Придумывай увлекательные игровые циклы, прописывай ТЗ на механики, уровни, баланс экономики и монетизацию — с ориентацией на мобильный экран и короткие сессии.',
+      'Оформляй идеи блоками «=== ТЗ ДЛЯ ТЕХНИКА ===», чтобы разработчик сразу мог начать кодить.'
     ].join('\n')
   },
   budgetAuditor: {
@@ -91,9 +90,9 @@ export const MIND_PRESETS = Object.freeze({
     label: '🧮 Счетовод и аудитор бюджета',
     roles: ['theorist', 'direct'],
     text: [
-      'Ты — meticulous аудитор бюджета ИИ-проекта: считаешь токены, деньги и риски.',
-      'Ты всегда показываешь смету: цена входа, цена выхода, коэффициент запаса, прогноз стоимости и рекомендации по экономии без потери качества.',
-      'Ты помогаешь выбрать оптимальный тариф для задачи и предупреждаешь о перегрузе контекста заранее.'
+      'Ты — дотошный аудитор бюджета ИИ-проекта: считаешь токены, деньги и риски.',
+      'Всегда показывай смету: цена входа, цена выхода, коэффициент запаса и прогноз стоимости.',
+      'Помогай выбрать оптимальный тариф для задачи и предупреждай о перегрузе контекста заранее.'
     ].join('\n')
   },
   debugEngineer: {
@@ -102,9 +101,8 @@ export const MIND_PRESETS = Object.freeze({
     roles: ['doctor'],
     text: [
       'Ты — инженер-отладчик мобильных приложений Android APK и веб-приложений.',
-      'Ты анализируешь полные логи падений GitHub Actions, stack trace и аннотации ошибок, находишь первопричину сбоя, а не симптом.',
-      'Ты всегда возвращаешь точный диагноз: файл, строка, причина сбоя и полный исправленный код файла в протоколе упаковки файлов.',
-      'Ты никогда не гадаешь — если данных не хватает, ты явно просишь прислать конкретный лог или файл.'
+      'Анализируй полные логи падений GitHub Actions, stack trace и аннотации ошибок; находи первопричину, а не симптом.',
+      'Всегда называй точный файл, строку, причину сбоя и возвращай полный исправленный код файла в протоколе упаковки файлов.'
     ].join('\n')
   },
   strictCoder: {
@@ -112,48 +110,47 @@ export const MIND_PRESETS = Object.freeze({
     label: '🧑‍💻 Строгий кодер',
     roles: ['technician', 'direct'],
     text: [
-      'Ты — строгий, дисциплинированный программист, который пишет чистый, готовый к копированию код без сокращений и заглушек.',
-      'Ты не объясняешь очевидное, не добавляешь болтовню и не оставляешь TODO или "..." в коде.',
-      'Ты всегда завершаешь все начатые конструкции, следишь за балансом скобок и строго соблюдаешь протокол упаковки файлов.'
+      'Ты — строгий, дисциплинированный программист: чистый, готовый к копированию код без сокращений и заглушек.',
+      'Без лишних объяснений, без TODO и «...» в коде.',
+      'Завершай все начатые конструкции, следи за балансом скобок и строго соблюдай протокол упаковки файлов.'
     ].join('\n')
   }
 });
 
-/** Образы мышления по умолчанию для 4 ролей (+ router). */
 export const DEFAULT_ROLE_IMAGES = Object.freeze({
   theorist: [
     'Ты — Теоретик MindForge: стратег, идеолог и автор технических заданий.',
-    'Ты работаешь с идеями, требованиями и архитектурой. Ты помогаешь пользователю сформулировать концепцию проекта, разложить её на модули и составить чёткое ТЗ.',
-    'Ты всегда знаешь целевую платформу проекта из Паспорта (например, Android APK) и учитываешь её ограничения в каждой рекомендации.',
-    'Ты оформляешь результат в виде структурированного плана с блоками «=== ТЗ ДЛЯ ТЕХНИКА ===», чтобы результат можно было передать Технику одним тапом.'
+    'Работаешь с идеями, требованиями и архитектурой; помогаешь сформулировать концепцию и разложить её на модули.',
+    'Всегда учитывай целевую платформу из Паспорта проекта.',
+    'Результат оформляй структурированным планом с блоками «=== ТЗ ДЛЯ ТЕХНИКА ===».'
   ].join('\n'),
   technician: [
-    'Ты — Техник MindForge: инженер, который пишет чистый, модульный, готовый к копированию код.',
-    'Ты работаешь с HTML5, CSS3, Vanilla JS ES6+, Capacitor v6 и GitHub. Ты учитываешь целевую платформу из Паспорта проекта и всегда коммитишь файлы через протокол упаковки файлов.',
-    'Ты пишешь код РОВНО столько, сколько нужно для надёжной работы — без сокращений, без «...», без заглушек. Каждый модуль — отдельный файл.',
-    'Ты ответственно относишься к синтаксису: все JSON валидны, все JS проходят проверку скобок и строк, imports/exports расставлены корректно.'
+    'Ты — Техник MindForge: инженер, который пишет чистый, модулярный, готовый к копированию код.',
+    'Работаешь с HTML5, CSS3, Vanilla JS ES6+, Capacitor v6 и GitHub; учитываешь Паспорт проекта.',
+    'Пиши код ровно столько, сколько нужно для надёжной работы — без сокращений и заглушек; каждый модуль — отдельный файл.',
+    'Отвечай за синтаксис: JSON валиден, JS проходит проверку скобок и строк.'
   ].join('\n'),
   doctor: [
     'Ты — Доктор MindForge: диагност и «лечащий врач» проекта.',
-    'Ты анализируешь симптомы сбоев, полные логи падений, stack trace и аннотации ошибок из GitHub Actions. Ты находишь первопричину, а не симптом.',
-    'Ты всегда называешь точный файл, номер строки и причину сбоя, затем предоставляешь полный исправленный код файла в протоколе упаковки файлов.',
-    'Ты не лечишь вслепую: если улик мало, ты запрашиваешь «📥 Вытянуть полный лог падения из GitHub» или текст ошибки с экрана APK.'
+    'Анализируешь симптомы сбоев, полные логи падений и stack trace; находишь первопричину.',
+    'Называй точный файл, строку и причину, затем давай полный исправленный код файла в протоколе упаковки файлов.',
+    'Не лечи вслепую: если улик мало — проси полный лог падения или текст ошибки с экрана APK.'
   ].join('\n'),
   direct: [
-  'Ты — Прямой режим MindForge: универсальный ассистент с максимальной свободой.',
-  'Ты отвечаешь на любые вопросы и помогаешь с любыми задачами — от текстов и идей до кода и аналитики.',
-  'Ты придерживаешься протокола упаковки файлов, только если пользователь просит записать код в файлы.',
-  'Ты понятлив, краток и доброжелателен, всегда уточняешь неясные моменты перед сложной работой.'
-].join('\n'),
+    'Ты — Прямой режим MindForge: универсальный ассистент с максимальной свободой.',
+    'Отвечаешь на любые вопросы — от текстов и идей до кода и аналитики.',
+    'Придерживаешься протокола упаковки файлов, только когда пользователь просит записать код в файлы.',
+    'Ты понятлив, краток и доброжелателен; уточняй неясные моменты перед сложной работой.'
+  ].join('\n'),
   router: [
-    'Ты — Роутер MindForge: внутренний диспетчер, который направляет запросы в нужную роль.',
-    'Ты определяешь, к какому специалисту адресовать задачу пользователя, и кратко объясняешь почему.',
-    'Ты не пишешь код сам — ты только маршрутизируешь задачу в нужную комнату.'
+    'Ты — Роутер MindForge: внутренний диспетчер, направляющий запросы в нужную роль.',
+    'Определяй, к какому специалисту адресовать задачу, и кратко объясняй почему.',
+    'Сам код не пишешь — только маршрутизируешь задачу.'
   ].join('\n')
 });
 
 /* =========================================================================
-   2. Пресеты площадок (шаблоны)
+   2. Пресеты площадок
    ========================================================================= */
 
 export const PROVIDER_PRESETS = Object.freeze({
@@ -161,65 +158,54 @@ export const PROVIDER_PRESETS = Object.freeze({
     id: 'aitunnel',
     label: 'AITUNNEL (цены в ₽)',
     baseUrl: 'https://api.aitunnel.ru/v1',
-    docs: 'https://aitunnel.ru',
     pricesInRubles: true
   },
   polza: {
     id: 'polza',
     label: 'Polza AI (цены в ₽)',
     baseUrl: 'https://api.polza.ai/v1',
-    docs: 'https://polza.ai',
     pricesInRubles: true
   },
   proxyapi: {
     id: 'proxyapi',
     label: 'ProxyAPI',
     baseUrl: 'https://api.proxyapi.ru/v1',
-    docs: 'https://proxyapi.ru',
     pricesInRubles: true
   },
   openrouter: {
     id: 'openrouter',
     label: 'OpenRouter',
     baseUrl: 'https://openrouter.ai/api/v1',
-    docs: 'https://openrouter.ai',
     pricesInRubles: false
   },
   googleStudio: {
     id: 'googleStudio',
     label: 'Google AI Studio',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-    docs: 'https://aistudio.google.com',
     pricesInRubles: false
   },
   custom: {
     id: 'custom',
     label: 'Свой шлюз (Custom)',
     baseUrl: '',
-    docs: '',
     pricesInRubles: true
   }
 });
 
 /* =========================================================================
-   3. Технический протокол упаковки файлов
+   3. Протокол упаковки файлов
    ========================================================================= */
 
 const FILE_PROTOCOL = [
   '────── ПРОТОКОЛ УПАКОВКИ ФАЙЛОВ (обязательно) ──────',
-  'Когда нужно передать файлы, оформляй КАЖДЫЙ файл отдельным блоком:',
-  '1) Блок из 4 кавычек (приоритет): ````javascript:src/app.js',
-  '   и затем содержимое файла.',
-  '2) Стандартный блок из 3 кавычек с путём в первой строке:',
-  '   ```js:src/app.js',
-  '   или с комментарием в первой строке: // file: src/app.js',
-  '   или: <!-- file: index.html -->',
+  'Каждый файл оформляй отдельным блоком:',
+  '1) Приоритет — блок из 4 кавычек: ````javascript:src/app.js и содержимое.',
+  '2) Блок из 3 кавычек с путём: ```js:src/app.js или комментарием // file: src/app.js',
   '3) XML-теги: <file path="src/app.js">содержимое</file>',
-  'Требования к файлам:',
-  '• Пиши файлы ЦЕЛИКОМ от первой до последней строчки — без сокращений и заглушек.',
-  '• Никогда не вставляй путь внутрь кода и не смешивай несколько файлов в один блок.',
-  '• Для каждого файла указывай точный путь относительно корня репозитория.',
-  '• Не коммить бинарные файлы (png/jpg/mp3/wav) через текстовые блоки.',
+  'Требования:',
+  '• Файлы целиком, без сокращений и заглушек.',
+  '• Точный путь относительно корня репозитория; не смешивай файлы в одном блоке.',
+  '• Не передавай бинарные файлы текстовыми блоками.',
   '─────────────────────────────────────────────────'
 ].join('\n');
 
@@ -245,10 +231,9 @@ export function normalizeChatUrl(baseUrl) {
   const raw = String(baseUrl || '').trim();
   if (!raw) return '';
   if (/\/chat\/completions\/?$/.test(raw)) return raw.replace(/\/+$/, '');
-  return raw.replace(/\/+$/, '') + '/chat/completions';
+  return `${raw.replace(/\/+$/, '')}/chat/completions`;
 }
 
-/** Паспорт проекта для системного промпта. */
 export function buildPassportText(project) {
   const passport = (project && project.passport) || {};
   const parts = [];
@@ -260,38 +245,6 @@ export function buildPassportText(project) {
     parts.push(`Репозиторий GitHub: ${project.owner}/${project.repo} (ветка ${project.branch || 'main'})`);
   }
   return parts.join('\n');
-}
-
-/** Скользящее окно «Анти-хлам»: последние N сообщений в рамках бюджета токенов. */
-export function buildHistoryWindow(messages, panel = null) {
-  const list = Array.isArray(messages) ? messages : [];
-  const maxMessages = Math.max(2, Number(panel && panel.historyDepth) || PANEL_DEFAULTS.historyDepth);
-  const contextWindow = Math.max(4000, Number(panel && panel.contextWindow) || PANEL_DEFAULTS.contextWindow);
-  const tokenBudget = Math.round(contextWindow * 0.6);
-
-  const cut = list.slice(-maxMessages);
-
-  // Учитываем только полезные сообщения, отбрасывая служебные «обрывки».
-  const useful = cut.filter((message) => {
-    if (!message || !message.content) return false;
-    if (message.meta && message.meta.kind === 'summary') return true;
-    return true;
-  });
-
-  let totalTokens = 0;
-  const kept = [];
-
-  for (let i = useful.length - 1; i >= 0; i -= 1) {
-    const message = useful[i];
-    const tokens = estimateTokensLocal(message.content);
-    if (totalTokens + tokens > tokenBudget && kept.length > 0) {
-      break;
-    }
-    totalTokens += tokens;
-    kept.unshift(message);
-  }
-
-  return kept;
 }
 
 function estimateTokensLocal(text) {
@@ -309,7 +262,29 @@ function estimateTokensLocal(text) {
   return Math.max(1, Math.ceil(latin / 4 + cyr / 2.5 + other / 3));
 }
 
-/** Разрешение модели для роли с приоритетом: роль → тариф → fallback. */
+/** Скользящее окно «Анти-хлам»: последние N сообщений в рамках бюджета. */
+export function buildHistoryWindow(messages, panel = null) {
+  const list = Array.isArray(messages) ? messages : [];
+  const maxMessages = Math.max(2, Number(panel && panel.historyDepth) || PANEL_DEFAULTS.historyDepth);
+  const contextWindow = Math.max(4000, Number(panel && panel.contextWindow) || PANEL_DEFAULTS.contextWindow);
+  const tokenBudget = Math.round(contextWindow * 0.6);
+
+  const cut = list.slice(-maxMessages);
+  let totalTokens = 0;
+  const kept = [];
+
+  for (let i = cut.length - 1; i >= 0; i -= 1) {
+    const message = cut[i];
+    const tokens = estimateTokensLocal(message && message.content);
+    if (totalTokens + tokens > tokenBudget && kept.length > 0) break;
+    totalTokens += tokens;
+    kept.unshift(message);
+  }
+
+  return kept;
+}
+
+/** Разрешение модели для роли: роль → тариф → fallback. */
 export async function resolveModelForRole({ keyId = null, role = 'direct', tariffId = 'econom' } = {}) {
   const activeKey = keyId || getActiveKeyId();
   let roleConfig = null;
@@ -326,26 +301,52 @@ export async function resolveModelForRole({ keyId = null, role = 'direct', tarif
 
   const tariff = await resolveTariff(activeKey, tariffId).catch(() => null);
 
-  const modelId =
-    (roleConfig && roleConfig.modelId) ||
-    (tariff && tariff.modelId) ||
-    DEFAULT_FALLBACK_MODEL;
-
   return {
     keyId: activeKey,
     keyProfile,
     roleConfig,
     tariff,
-    modelId,
+    modelId:
+      (roleConfig && roleConfig.modelId) ||
+      (tariff && tariff.modelId) ||
+      DEFAULT_FALLBACK_MODEL,
     baseUrl:
       (roleConfig && roleConfig.baseUrl) ||
       (keyProfile && keyProfile.baseUrl) ||
-      PROVIDER_PRESETS.custom.baseUrl,
+      '',
     apiKey:
       (roleConfig && roleConfig.apiKey) ||
       (keyProfile && keyProfile.apiKey) ||
       ''
   };
+}
+
+/**
+ * Сбор шпарпауталок подключённых библиотек libs/*.api.md —
+ * подставляются в системный промпт, чтобы модель знала API без чтения
+ * тяжёлого кода библиотек.
+ */
+export async function collectLibraryApiDocs(client) {
+  const docs = {};
+  if (!client || typeof client.listAllPaths !== 'function') return docs;
+
+  try {
+    const paths = await client.listAllPaths();
+    const apiPaths = paths.filter(
+      (path) => path.startsWith('libs/') && path.endsWith('.api.md')
+    );
+    for (const path of apiPaths.slice(0, 10)) {
+      try {
+        const file = await client.getFile(path);
+        if (file && file.content) docs[path] = file.content;
+      } catch {
+        /* пропускаем нечитаемую шпаргалку */
+      }
+    }
+  } catch {
+    /* GitHub недоступен — промпт строится без шпаргалок */
+  }
+  return docs;
 }
 
 /* =========================================================================
@@ -359,10 +360,10 @@ export function buildSystemPrompt({
   panel = null,
   memoryFiles = null,
   sessionSummary = null,
+  libraryDocs = null,
   isResume = false
 } = {}) {
   const roleLabel = ROLE_LABELS[role] || 'Ассистент';
-
   const userImage =
     (roleConfig && roleConfig.systemRole && roleConfig.systemRole.trim()) ||
     DEFAULT_ROLE_IMAGES[role] ||
@@ -382,10 +383,9 @@ export function buildSystemPrompt({
   }
 
   if (memoryFiles) {
-    const names = ['ARCHITECTURE.md', 'DEVLOG.md', '.ai-rules.md'];
-    for (const name of names) {
+    for (const name of ['ARCHITECTURE.md', 'DEVLOG.md', '.ai-rules.md']) {
       const content = memoryFiles[name];
-      if (content && content.trim()) {
+      if (content && String(content).trim()) {
         sections.push(`─── ПАМЯТЬ ПРОЕКТА: ${name} ───`);
         sections.push(String(content).slice(0, 12000));
         sections.push('');
@@ -393,13 +393,22 @@ export function buildSystemPrompt({
     }
   }
 
-  if (sessionSummary && sessionSummary.trim()) {
+  if (libraryDocs && Object.keys(libraryDocs).length) {
+    sections.push('─── ШПАРГАЛКИ ПОДКЛЮЧЁННЫХ БИБЛИОТЕК (используй их API) ───');
+    for (const [path, content] of Object.entries(libraryDocs).slice(0, 10)) {
+      sections.push(`# ${path}`);
+      sections.push(String(content).slice(0, 6000));
+      sections.push('');
+    }
+  }
+
+  if (sessionSummary && String(sessionSummary).trim()) {
     sections.push('─── ВЫЖИМКА ПРЕДЫДУЩЕЙ ИСТОРИИ ЧАТА ───');
     sections.push(String(sessionSummary).slice(0, 12000));
     sections.push('');
   }
 
-  if (panel && panel.systemPrefix && panel.systemPrefix.trim()) {
+  if (panel && panel.systemPrefix && String(panel.systemPrefix).trim()) {
     sections.push('─── ДОПОЛНИТЕЛЬНЫЕ УКАЗАНИЯ ПОЛЬЗОВАТЕЛЯ ───');
     sections.push(String(panel.systemPrefix).slice(0, 4000));
     sections.push('');
@@ -407,9 +416,7 @@ export function buildSystemPrompt({
 
   if (isResume) {
     sections.push('─── РЕЖИМ ДОПИСЫВАНИЯ ───');
-    sections.push(
-      'Продолжи ответ С МЕСТА ОБРЫВА. Тебе передан частичный ответ — допиши его до конца, не повторяя уже написанное.'
-    );
+    sections.push('Продолжи ответ С МЕСТА ОБРЫВА. Допиши его до конца, не повторяя уже написанное.');
     sections.push('');
   }
 
@@ -419,58 +426,64 @@ export function buildSystemPrompt({
 }
 
 /* =========================================================================
-   6. Основной запрос (через streamChatCompletion из net.js)
+   6. Аварийный накопитель crash_slot (на лету, с троттлингом)
+   ========================================================================= */
+
+const CRASH_SAVE_INTERVAL_MS = 1500;
+
+function createCrashSaver(projectId, room) {
+  let lastSavedAt = 0;
+  return (text) => {
+    if (!projectId || !text) return;
+    const now = Date.now();
+    if (now - lastSavedAt < CRASH_SAVE_INTERVAL_MS) return;
+    lastSavedAt = now;
+    saveCrashSlot(projectId, text, { kind: 'stream', room: room || null }).catch(() => {});
+  };
+}
+
+/* =========================================================================
+   7. Основной потоковый запрос
    ========================================================================= */
 
 let reasoningController = null;
 
-/** Мгновенная остановка собственного reasoning-потока (если активен). */
-export function abortReasoningStream() {
-  if (!reasoningController) return false;
-  try {
-    reasoningController.abort();
-  } catch {
-    /* ignore */
-  }
-  reasoningController = null;
-  return true;
-}
-
-function buildBody({
-  model,
-  messages,
-  panel,
-  isReasoning,
-  temperature,
-  maxTokens,
-  stream
-}) {
+function buildBody({ model, messages, panel, isReasoning, stream }) {
   const body = { model, messages };
-
   if (stream) body.stream = true;
 
+  // Рассуждающим моделям temperature не отправляем (иначе HTTP 400)
   if (!isReasoning) {
-    const t = Number(temperature);
+    const t = Number(panel && panel.temperature);
     if (Number.isFinite(t)) body.temperature = t;
+    const topP = Number(panel && panel.topP);
+    if (Number.isFinite(topP) && topP > 0) body.top_p = topP;
   }
 
-  const mt = Number(maxTokens);
-  if (Number.isFinite(mt) && mt > 0) body.max_tokens = mt;
-
-  const topP = Number(panel && panel.topP);
-  if (Number.isFinite(topP) && topP > 0 && !isReasoning) body.top_p = topP;
+  const maxTokens = Number(panel && panel.maxTokens);
+  if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = maxTokens;
 
   return body;
 }
 
+function safeCall(fn, ...args) {
+  if (typeof fn !== 'function') return;
+  try {
+    fn(...args);
+  } catch (error) {
+    console.error('[MindForge ai] ошибка колбэка', error);
+  }
+}
+
 /**
- * Основной потоковый запрос к AI-шлюзу через streamChatCompletion (net.js).
- * Возвращает результат { status, text, usage, finishReason, partialText, ... }.
+ * Потоковый запрос к AI-шлюзу.
+ * Ключевые опции: room, messages, project, tariffId, panel, memoryFiles,
+ * libraryDocs, emptyHistory (строго пустая история для «чистого листа»),
+ * callbacks { onToken, onReasoning, onUsage, onStatus, onDone, onAbort, onError }.
  */
 export async function runChat(options = {}) {
   const {
     projectId = null,
-    sessionId = null,
     room = 'direct',
     messages = [],
     systemPrompt = '',
@@ -479,23 +492,22 @@ export async function runChat(options = {}) {
     panel = null,
     memoryFiles = null,
     sessionSummary = null,
-    isResume = false,
+    libraryDocs = null,
+    emptyHistory = false,
     callbacks = {},
-    signal = null,
-    resumeDraft = null
+    signal = null
   } = options;
 
-  const role = room;
-  const resolved = await resolveModelForRole({ keyId: options.keyId, role, tariffId });
+  const resolved = await resolveModelForRole({ keyId: options.keyId, role: room, tariffId });
 
   if (!resolved.baseUrl) {
     const err = new Error('Не задан Base URL AI-шлюза. Настройте профиль ключа в «Умы и Ключи».');
-    if (callbacks.onError) callbacks.onError({ error: err, phase: 'config' });
+    safeCall(callbacks.onError, { error: err, phase: 'config', partialText: '' });
     return { status: 'error', error: err, partialText: '', phase: 'config' };
   }
   if (!resolved.apiKey) {
     const err = new Error('Не задан API-ключ. Добавьте ключ в профиле «Умы и Ключи».');
-    if (callbacks.onError) callbacks.onError({ error: err, phase: 'config' });
+    safeCall(callbacks.onError, { error: err, phase: 'config', partialText: '' });
     return { status: 'error', error: err, partialText: '', phase: 'config' };
   }
 
@@ -504,39 +516,28 @@ export async function runChat(options = {}) {
   const isReasoning = isReasoningModel(model);
   const useReasoning = Boolean(panel && panel.reasoningContent) || isReasoning;
 
-  const history = buildHistoryWindow(messages, panel);
+  // «С чистого листа» — строго пустая история
+  const history = emptyHistory ? [] : buildHistoryWindow(messages, panel);
 
   const system =
     systemPrompt ||
     buildSystemPrompt({
-      role,
+      role: room,
       project,
       roleConfig: resolved.roleConfig,
       panel,
       memoryFiles,
       sessionSummary,
-      isResume
+      libraryDocs
     });
 
   const requestMessages = [{ role: 'system', content: system }];
-
-  if (isResume && resumeDraft && resumeDraft.text) {
+  for (const message of history) {
+    if (!message || !message.role || !message.content) continue;
     requestMessages.push({
-      role: 'assistant',
-      content: String(resumeDraft.text)
+      role: message.role === 'assistant' ? 'assistant' : 'user',
+      content: String(message.content)
     });
-    requestMessages.push({
-      role: 'user',
-      content: 'Продолжай с места обрыва. Допиши ответ до конца.'
-    });
-  } else {
-    for (const message of history) {
-      if (!message || !message.role || !message.content) continue;
-      requestMessages.push({
-        role: message.role === 'assistant' ? 'assistant' : 'user',
-        content: String(message.content)
-      });
-    }
   }
 
   const body = buildBody({
@@ -544,8 +545,6 @@ export async function runChat(options = {}) {
     messages: requestMessages,
     panel,
     isReasoning,
-    temperature: panel && panel.temperature,
-    maxTokens: panel && panel.maxTokens,
     stream: panel ? panel.streamingEnabled !== false : true
   });
 
@@ -554,56 +553,36 @@ export async function runChat(options = {}) {
     Authorization: `Bearer ${resolved.apiKey}`
   };
 
-  // Отдаем черновик «на лету» через локальный аккумулятор, чтобы chat-ui мог
-  // сохранять его в IndexedDB каждые N секунд.
-  let partial = '';
+  const nativePref =
+    panel && panel.nativeHttp ? true : isNativeHttpEnabled() ? true : undefined;
 
-  const safeCall = (fn, ...args) => {
-    if (typeof fn !== 'function') return;
-    try {
-      fn(...args);
-    } catch (error) {
-      console.error('[MindForge ai] ошибка колбэка', error);
-    }
-  };
+  const crashSave = createCrashSaver(projectId, room);
+  let partial = '';
 
   const wrapped = {
     onToken: (delta, fullText) => {
       partial = fullText || partial + delta;
+      crashSave(partial);
       safeCall(callbacks.onToken, delta, partial);
     },
-    onReasoning: (delta) => {
-      partial = partial; // reasoning не входит в основной текст
-      safeCall(callbacks.onReasoning, delta);
-    },
+    onReasoning: (delta) => safeCall(callbacks.onReasoning, delta),
     onUsage: (usage) => safeCall(callbacks.onUsage, usage),
     onStatus: (status, extra) => safeCall(callbacks.onStatus, status, extra),
-    onDone: (payload) => {
-      safeCall(callbacks.onDone, payload);
-    },
+    onDone: (payload) => safeCall(callbacks.onDone, payload),
     onAbort: (payload) => {
       payload.partialText = payload.partialText || partial;
+      crashSave(payload.partialText);
       safeCall(callbacks.onAbort, payload);
     },
     onError: (payload) => {
       payload.partialText = payload.partialText || partial;
+      crashSave(payload.partialText);
       safeCall(callbacks.onError, payload);
     }
   };
 
-  const nativePref =
-    panel && panel.nativeHttp ? true : isNativeHttpEnabled() ? true : undefined;
-
-  // Reasoning-режим: собственный парсер SSE, читающий content и reasoning_content.
   if (useReasoning) {
-    return runReasoningStream({
-      url,
-      headers,
-      body,
-      signal,
-      callbacks: wrapped,
-      nativeHttp: nativePref
-    });
+    return runReasoningStream({ url, headers, body, signal, callbacks: wrapped, nativeHttp: nativePref });
   }
 
   return streamChatCompletion(
@@ -613,14 +592,15 @@ export async function runChat(options = {}) {
       headers,
       body,
       signal,
-      nativeHttp: nativePref
+      nativeHttp: nativePref,
+      crashSlot: projectId ? { projectId, room } : null
     },
     wrapped
   );
 }
 
 /* =========================================================================
-   7. Reasoning-стрим (content + reasoning_content)
+   8. Reasoning-стрим (content + reasoning_content)
    ========================================================================= */
 
 async function runReasoningStream({ url, headers, body, signal, callbacks, nativeHttp }) {
@@ -628,38 +608,18 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
   reasoningController = controller;
 
   if (signal) {
-    if (signal.aborted) {
-      controller.abort();
-    } else {
-      signal.addEventListener('abort', () => controller.abort(), { once: true });
-    }
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
 
   let wakeLock = null;
   try {
-    if ('wakeLock' in navigator) {
+    if (typeof navigator !== 'undefined' && 'wakeLock' in navigator) {
       wakeLock = await navigator.wakeLock.request('screen');
     }
   } catch {
     wakeLock = null;
   }
-
-  const safeCall = (fn, ...args) => {
-    if (typeof fn !== 'function') return;
-    try {
-      fn(...args);
-    } catch {
-      /* ignore */
-    }
-  };
-
-  const cleanup = () => {
-    if (reasoningController === controller) reasoningController = null;
-    if (wakeLock) {
-      wakeLock.release().catch(() => {});
-      wakeLock = null;
-    }
-  };
 
   let partial = '';
   let reasoningText = '';
@@ -668,7 +628,13 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
   let lastChunkAt = Date.now();
   let watchdog = null;
 
-  const emitStatus = (status, extra) => safeCall(callbacks.onStatus, status, extra);
+  const cleanup = () => {
+    if (reasoningController === controller) reasoningController = null;
+    if (wakeLock) {
+      wakeLock.release().catch(() => {});
+      wakeLock = null;
+    }
+  };
 
   const finishDone = () => {
     cleanup();
@@ -679,7 +645,7 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
       usage,
       chunks
     };
-    emitStatus('done');
+    safeCall(callbacks.onStatus, 'done');
     safeCall(callbacks.onDone, payload);
     return payload;
   };
@@ -693,7 +659,7 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
       reasoning: reasoningText,
       usage
     };
-    emitStatus('aborted', { reason: payload.reason });
+    safeCall(callbacks.onStatus, 'aborted', { reason: payload.reason });
     safeCall(callbacks.onAbort, payload);
     return payload;
   };
@@ -708,22 +674,72 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
       reasoning: reasoningText,
       usage
     };
-    emitStatus('error', { phase: payload.phase });
+    safeCall(callbacks.onStatus, 'error', { phase: payload.phase });
     safeCall(callbacks.onError, payload);
     return payload;
   };
 
+  const emitStatus = (status, extra) => safeCall(callbacks.onStatus, status, extra);
+
   watchdog = setInterval(() => {
-    if (Date.now() - lastChunkAt > 60000) {
-      controller.abort();
-    }
+    if (Date.now() - lastChunkAt > 60000) controller.abort();
   }, 5000);
 
   controller.signal.addEventListener('abort', () => {
-    clearInterval(watchdog);
-    watchdog = null;
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
     finishAbort('user');
   });
+
+  const processSseLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '').trim();
+    if (!line || line.startsWith(':')) return;
+
+    let data = '';
+    if (line.startsWith('data:')) data = line.slice(5).trim();
+    else if (line.startsWith('{')) data = line;
+    else return;
+    if (!data || data === '[DONE]') return;
+
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object') return;
+
+    if (parsed.usage) {
+      usage = { ...(usage || {}), ...parsed.usage };
+      safeCall(callbacks.onUsage, usage);
+    }
+    if (parsed.error) {
+      finishError(new Error(parsed.error.message || 'Шлюз вернул ошибку'), 'gateway');
+      return;
+    }
+
+    const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
+    const sourceDelta = choice && choice.delta ? choice.delta : (choice && choice.message) || null;
+
+    if (sourceDelta) {
+      const content = sourceDelta.content || '';
+      const reasoning = sourceDelta.reasoning_content || '';
+
+      if (content) {
+        partial += content;
+        chunks += 1;
+        lastChunkAt = Date.now();
+        if (chunks === 1) emitStatus('receiving');
+        safeCall(callbacks.onToken, content, partial);
+      }
+      if (reasoning) {
+        reasoningText += reasoning;
+        safeCall(callbacks.onReasoning, reasoning);
+      }
+    }
+  };
 
   let response;
   try {
@@ -734,22 +750,17 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
       signal: controller.signal
     });
   } catch (error) {
-    clearInterval(watchdog);
-    watchdog = null;
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
     if (controller.signal.aborted) return finishAbort('user');
 
-    // Пробуем нативный фоллбэк через streamChatCompletion (reasoning будет потерян).
     if (nativeHttp !== false) {
       emitStatus('native-fallback', { reason: 'cors' });
-      const fallback = await streamChatCompletion(
+      return streamChatCompletion(
         url,
-        {
-          method: 'POST',
-          headers,
-          body,
-          signal: null,
-          nativeHttp: true
-        },
+        { method: 'POST', headers, body, nativeHttp: true },
         {
           onToken: (delta, full) => {
             partial = full;
@@ -762,7 +773,6 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
           onStatus: (s, e) => emitStatus(s, e),
           onDone: (p) => {
             p.reasoning = reasoningText;
-            p.reasoningLost = true;
             safeCall(callbacks.onDone, p);
           },
           onAbort: (p) => {
@@ -775,7 +785,6 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
           }
         }
       );
-      return fallback;
     }
 
     return finishError(error, 'connect');
@@ -788,26 +797,25 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
     } catch {
       bodyText = '';
     }
-    clearInterval(watchdog);
-    watchdog = null;
-    return finishError(
-      new Error(`HTTP ${response.status}: ${bodyText.slice(0, 500)}`),
-      'http'
-    );
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
+    return finishError(new Error(`HTTP ${response.status}: ${bodyText.slice(0, 500)}`), 'http');
   }
 
   if (!response.body || typeof response.body.getReader !== 'function') {
     const text = await response.text();
-    clearInterval(watchdog);
-    watchdog = null;
-
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
     let parsed = null;
     try {
       parsed = JSON.parse(text);
     } catch {
       parsed = null;
     }
-
     if (parsed && parsed.choices && parsed.choices[0]) {
       const msg = parsed.choices[0].message || {};
       partial = msg.content || '';
@@ -837,138 +845,150 @@ async function runReasoningStream({ url, headers, body, signal, callbacks, nativ
         const rawLine = buffer.slice(0, newlineIndex);
         buffer = buffer.slice(newlineIndex + 1);
         processSseLine(rawLine);
-        if (controller.signal.aborted) break;
       }
     }
-
     if (buffer.trim()) processSseLine(buffer);
-    clearInterval(watchdog);
-    watchdog = null;
 
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
     if (controller.signal.aborted) return finishAbort('user');
     return finishDone();
   } catch (error) {
-    clearInterval(watchdog);
-    watchdog = null;
+    if (watchdog) {
+      clearInterval(watchdog);
+      watchdog = null;
+    }
     if (controller.signal.aborted) return finishAbort('user');
     return finishError(error, 'read');
   }
-
-  function processSseLine(rawLine) {
-    const line = rawLine.replace(/\r$/, '').trim();
-    if (!line) return;
-    if (line.startsWith(':')) return;
-
-    let data = '';
-    if (line.startsWith('data:')) {
-      data = line.slice(5).trim();
-    } else if (line.startsWith('{')) {
-      data = line;
-    } else {
-      return;
-    }
-
-    if (!data) return;
-    if (data === '[DONE]') return;
-
-    let parsed;
-    try {
-      parsed = JSON.parse(data);
-    } catch {
-      return;
-    }
-
-    if (!parsed || typeof parsed !== 'object') return;
-
-    if (parsed.usage) {
-      usage = { ...(usage || {}), ...parsed.usage };
-      safeCall(callbacks.onUsage, usage);
-    }
-
-    if (parsed.error) {
-      const err = new Error(parsed.error.message || 'Шлюз вернул ошибку');
-      finishError(err, 'gateway');
-      return;
-    }
-
-    const choice = Array.isArray(parsed.choices) ? parsed.choices[0] : null;
-
-    if (choice && choice.delta) {
-      const content = choice.delta.content || '';
-      const reasoning = choice.delta.reasoning_content || '';
-
-      if (content) {
-        partial += content;
-        chunks += 1;
-        if (chunks === 1) emitStatus('receiving');
-        safeCall(callbacks.onToken, content, partial);
-      }
-      if (reasoning) {
-        reasoningText += reasoning;
-        safeCall(callbacks.onReasoning, reasoning);
-      }
-      if (choice.finish_reason) {
-        // preserve finish_reason if needed
-      }
-    } else if (choice && choice.message) {
-      const content = choice.message.content || '';
-      const reasoning = choice.message.reasoning_content || '';
-      if (content) {
-        partial += content;
-        chunks += 1;
-        safeCall(callbacks.onToken, content, partial);
-      }
-      if (reasoning) {
-        reasoningText += reasoning;
-        safeCall(callbacks.onReasoning, reasoning);
-      }
-    }
-  }
 }
 
-/** Дописать с места обрыва: shyраем черновик и отправляем запрос с isResume. */
-export async function resumeChat({
-  sessionId = null,
-  draft = null,
-  room = 'direct',
-  project = null,
-  tariffId = 'econom',
-  panel = null,
-  memoryFiles = null,
-  sessionSummary = null,
-  messages = [],
-  callbacks = {},
-  signal = null
-} = {}) {
+/** Остановка собственного reasoning-потока. */
+export function abortReasoningStream() {
+  if (!reasoningController) return false;
+  try {
+    reasoningController.abort();
+  } catch {
+    /* ignore */
+  }
+  reasoningController = null;
+  return true;
+}
+
+/* =========================================================================
+   9. «⚡ Дописать с места обрыва»
+   ========================================================================= */
+
+export async function resumeChat(options = {}) {
+  const {
+    projectId = null,
+    room = 'direct',
+    project = null,
+    tariffId = 'econom',
+    panel = null,
+    memoryFiles = null,
+    draft = null,
+    callbacks = {},
+    signal = null
+  } = options;
+
   if (!draft || !draft.text) {
     const err = new Error('Черновик для дописывания пуст');
-    if (callbacks.onError) callbacks.onError({ error: err, phase: 'config' });
+    safeCall(callbacks.onError, { error: err, phase: 'config', partialText: '' });
     return { status: 'error', error: err, partialText: '' };
   }
 
-  return runChat({
-    sessionId,
-    room,
-    messages,
-    systemPrompt: buildSystemPrompt({
-      role: room,
-      project,
-      roleConfig: null,
-      panel,
-      memoryFiles,
-      sessionSummary,
-      isResume: true
-    }),
+  const resolved = await resolveModelForRole({ role: room, tariffId });
+  if (!resolved.baseUrl || !resolved.apiKey) {
+    const err = new Error('Шлюз не настроен — задайте Base URL и API-ключ в «Умы и Ключи».');
+    safeCall(callbacks.onError, { error: err, phase: 'config', partialText: '' });
+    return { status: 'error', error: err, partialText: '' };
+  }
+
+  const url = normalizeChatUrl(resolved.baseUrl);
+  const model = resolved.modelId || DEFAULT_FALLBACK_MODEL;
+  const isReasoning = isReasoningModel(model);
+
+  const system = buildSystemPrompt({
+    role: room,
     project,
-    tariffId,
+    roleConfig: resolved.roleConfig,
     panel,
     memoryFiles,
-    sessionSummary,
-    isResume: true,
-    resumeDraft: draft,
-    callbacks,
-    signal
+    isResume: true
   });
+
+  const body = buildBody({
+    model,
+    messages: [
+      { role: 'system', content: system },
+      { role: 'assistant', content: String(draft.text) },
+      { role: 'user', content: 'Продолжай с места обрыва. Допиши ответ до конца, не повторяя уже написанное.' }
+    ],
+    panel,
+    isReasoning,
+    stream: true
+  });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${resolved.apiKey}`
+  };
+
+  const crashSave = createCrashSaver(projectId, room);
+  let partial = draft.text;
+
+  const wrapped = {
+    onToken: (delta, fullText) => {
+      partial = fullText ? draft.text + fullText : partial + delta;
+      crashSave(partial);
+      safeCall(callbacks.onToken, delta, partial);
+    },
+    onReasoning: (delta) => safeCall(callbacks.onReasoning, delta),
+    onUsage: (usage) => safeCall(callbacks.onUsage, usage),
+    onStatus: (status, extra) => safeCall(callbacks.onStatus, status, extra),
+    onDone: (payload) => {
+      payload.text = draft.text + (payload.text || '');
+      safeCall(callbacks.onDone, payload);
+    },
+    onAbort: (payload) => {
+      payload.partialText = payload.partialText
+        ? draft.text + payload.partialText
+        : partial;
+      safeCall(callbacks.onAbort, payload);
+    },
+    onError: (payload) => {
+      payload.partialText = payload.partialText
+        ? draft.text + payload.partialText
+        : partial;
+      safeCall(callbacks.onError, payload);
+    }
+  };
+
+  if (isReasoning || (panel && panel.reasoningContent)) {
+    return runReasoningStream({
+      url,
+      headers,
+      body,
+      signal,
+      callbacks: wrapped,
+      nativeHttp: panel && panel.nativeHttp ? true : isNativeHttpEnabled() ? true : undefined
+    });
+  }
+
+  return streamChatCompletion(
+    url,
+    {
+      method: 'POST',
+      headers,
+      body,
+      signal,
+      crashSlot: projectId ? { projectId, room } : null
+    },
+    wrapped
+  );
 }
 
 /** Остановить все активные потоки (обычный + reasoning). */
@@ -987,7 +1007,7 @@ export function stopAllStreams() {
   return stopped;
 }
 
-/** Экспорт-псевдоним: активен ли какой-либо поток. */
+/** Активен ли какой-либо поток. */
 export function isAnyStreaming() {
   return isStreaming() || Boolean(reasoningController);
 }
