@@ -1,0 +1,99 @@
+name: Build Android Debug APK (MindForge)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Build web assets (www)
+        shell: bash
+        run: |
+          shopt -s nullglob
+          rm -rf www
+          mkdir -p www
+
+          root_files=(*.html *.css *.js)
+          if [ ${#root_files[@]} -gt 0 ]; then
+            cp -v "${root_files[@]}" www/
+          fi
+
+          for dir in assets public icons; do
+            if [ -d "$dir" ]; then
+              cp -r "$dir" www/
+            fi
+          done
+
+          echo "::group::www contents"
+          ls -la www
+          echo "::endgroup::"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Add Android platform and sync web assets
+        shell: bash
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Inject background/foreground permissions into AndroidManifest.xml
+        shell: bash
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+
+          if [ ! -f "$MANIFEST" ]; then
+            echo "::error::AndroidManifest.xml not found at $MANIFEST"
+            exit 1
+          fi
+
+          add_permission() {
+            local perm="$1"
+            if grep -qF "android.permission.${perm}\"" "$MANIFEST"; then
+              echo "Permission already present: android.permission.${perm}"
+            else
+              sed -i "s#</manifest>#    <uses-permission android:name=\"android.permission.${perm}\" />\n</manifest>#" "$MANIFEST"
+              echo "Permission added: android.permission.${perm}"
+            fi
+          }
+
+          add_permission "WAKE_LOCK"
+          add_permission "FOREGROUND_SERVICE"
+          add_permission "FOREGROUND_SERVICE_DATA_SYNC"
+
+          echo "::group::Final AndroidManifest.xml"
+          cat "$MANIFEST"
+          echo "::endgroup::"
+
+      - name: Build Debug APK
+        shell: bash
+        run: cd android && chmod +x gradlew && ./gradlew assembleDebug
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mindforge-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
