@@ -1,12 +1,13 @@
 /* =========================================================================
    MindForge — styles.css
-   Тёмная OLED-тема (#0B0D12). Строгий вертикальный Flex-каркас экрана чата:
+   Тёмная OLED-тема (#0B0D12). Жёсткий вертикальный Flex-каркас экрана чата:
    шапка → панель управления чатом → лента сообщений → зона ввода → навигация.
-   Ни одна верхняя/нижняя панель физически не перекрывает ленту сообщений.
+   Ни одна панель физически не перекрывает ленту сообщений; клавиатура
+   (visualViewport) не заезжает на сообщения благодаря flex-раскладке.
    ========================================================================= */
 
 /* =========================================================================
-   1. ПЕРЕМЕННЫЕ ТЕМЫ
+   1. Переменные темы
    ========================================================================= */
 :root {
   --bg: #0B0D12;
@@ -21,11 +22,12 @@
   --text-3: #7C8699;
   --accent: #4F8CFF;
   --accent-soft: rgba(79, 140, 255, 0.14);
-  --accent-border: rgba(79, 140, 255, 0.45);
   --success: #34D399;
   --warning: #FFA23D;
   --danger: #FF5D5D;
   --purple: #8B7CFF;
+  --diff-add: #34D399;
+  --diff-del: #FF7B72;
   --radius-s: 8px;
   --radius-m: 12px;
   --radius-l: 16px;
@@ -38,7 +40,7 @@
 }
 
 /* =========================================================================
-   2. БАЗОВЫЙ СБРОС И КАРКАС
+   2. Базовый сброс и каркас
    ========================================================================= */
 *,
 *::before,
@@ -108,7 +110,7 @@ img {
   outline-offset: 1px;
 }
 
-/* Главный каркас приложения — строгий вертикальный Flex */
+/* Главный каркас приложения — жёсткий вертикальный Flex */
 #app-shell {
   display: flex;
   flex-direction: column;
@@ -132,7 +134,7 @@ img {
 }
 
 /* =========================================================================
-   3. УТИЛИТЫ
+   3. Утилиты
    ========================================================================= */
 .visually-hidden {
   position: absolute !important;
@@ -247,7 +249,7 @@ img {
 }
 
 /* =========================================================================
-   4. ВЕРТИКАЛЬНЫЕ ФОРМЫ (строго column + gap: 6px)
+   4. Вертикальные формы (строго column + gap: 6px)
    ========================================================================= */
 .v-form {
   display: flex;
@@ -303,7 +305,6 @@ img {
   line-height: 1.45;
 }
 
-/* Горизонтальный переключатель внутри вертикальной формы */
 .form-check {
   display: flex;
   align-items: center;
@@ -313,7 +314,7 @@ img {
 }
 
 /* =========================================================================
-   5. ШАПКА ПРИЛОЖЕНИЯ
+   5. Шапка приложения
    ========================================================================= */
 .app-header {
   position: sticky;
@@ -322,7 +323,7 @@ img {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: calc(6px + var(--safe-top)) 8px 6px;
   background: linear-gradient(180deg, #10131B 0%, #0E1117 100%);
   border-bottom: 1px solid var(--border-1);
@@ -380,15 +381,40 @@ img {
   border-color: rgba(139, 92, 246, 0.4);
 }
 
+/* Переключатель ветки main / dev */
+.branch-switch-btn {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-family: var(--font-mono);
+  background: var(--surface-1);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+
+.branch-switch-btn:active {
+  background: var(--surface-3);
+  color: var(--text-1);
+}
+
 .header-actions {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+}
+
+.header-actions .icon-btn {
+  width: 36px;
+  height: 36px;
+  font-size: 15px;
 }
 
 /* =========================================================================
-   6. ПАНЕЛЬ УПРАВЛЕНИЯ АКТИВНЫМ ЧАТОМ
+   6. Панель управления активным чатом
    ========================================================================= */
 .chat-control-panel {
   position: relative;
@@ -468,7 +494,7 @@ img {
   top: calc(100% + 4px);
   right: 8px;
   z-index: 200;
-  min-width: 230px;
+  min-width: 240px;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -492,7 +518,7 @@ img {
 }
 
 /* =========================================================================
-   7. ПАНЕЛЬ УЛИК ДОКТОРА
+   7. Панель улик Доктора
    ========================================================================= */
 .doctor-panel {
   flex: 0 0 auto;
@@ -553,6 +579,7 @@ img {
 .paste-area-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -576,7 +603,7 @@ img {
 }
 
 /* =========================================================================
-   8. ЛЕНТА СООБЩЕНИЙ
+   8. Лента сообщений
    ========================================================================= */
 .feed-wrap {
   position: relative;
@@ -594,7 +621,7 @@ img {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 8px 6px 10px; /* боковые отступы ≤ 8px — лента на всю ширину экрана */
+  padding: 8px 6px 10px; /* боковые отступы ≤ 8px — лента на всю ширину */
   scroll-behavior: smooth;
 }
 
@@ -681,7 +708,6 @@ img {
   min-width: 0;
 }
 
-/* Сообщение пользователя — компактный «пузырь» справа */
 .msg-user .msg-body {
   align-self: flex-end;
   max-width: 94%;
@@ -691,7 +717,6 @@ img {
   border-radius: 12px 12px 4px 12px;
 }
 
-/* Сообщение ассистента — во всю ширину */
 .msg-assistant .msg-body {
   padding: 2px 0;
 }
@@ -737,7 +762,6 @@ img {
   padding: 1px 5px;
 }
 
-/* Индикатор потоковой генерации */
 .msg.msg-streaming .msg-text::after {
   content: "▍";
   color: var(--accent);
@@ -801,12 +825,11 @@ img {
   -webkit-user-select: text;
 }
 
-/* Свёрнутый блок кода */
 .code-block.is-collapsed pre {
   display: none;
 }
 
-/* ---------- Спойлеры длинных сообщений (>N слов) ---------- */
+/* ---------- Спойлеры длинных сообщений ---------- */
 .spoiler {
   margin: 6px 0;
   border: 1px dashed var(--border-2);
@@ -847,7 +870,9 @@ img {
   display: block;
 }
 
-/* ---------- Карточки предпросмотра файлов с валидацией ---------- */
+/* =========================================================================
+   9. Карточки предпросмотра файлов (диффы ±, валидация, секреты)
+   ========================================================================= */
 .file-card {
   margin: 6px 0;
   border: 1px solid var(--border-1);
@@ -863,6 +888,18 @@ img {
   padding: 7px 10px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border-1);
+}
+
+.file-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-1);
+}
+
+.file-card-row:last-child {
+  border-bottom: 0;
 }
 
 .file-name {
@@ -882,7 +919,7 @@ img {
   font-variant-numeric: tabular-nums;
 }
 
-/* Индикатор валидации синтаксиса */
+/* Индикаторы состояния */
 .syntax-state {
   flex: 0 0 auto;
   font-size: 10.5px;
@@ -910,6 +947,43 @@ img {
   border: 1px solid rgba(255, 93, 93, 0.45);
 }
 
+.secret-warn {
+  color: #FFD08A;
+  background: rgba(255, 162, 61, 0.12);
+  border: 1px solid rgba(255, 162, 61, 0.4);
+}
+
+/* Подсветка диффов (±) внутри предпросмотра */
+.diff-line {
+  display: block;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+
+.diff-line.diff-add {
+  background: rgba(52, 211, 153, 0.12);
+  color: #A7F3D0;
+}
+
+.diff-line.diff-del {
+  background: rgba(255, 123, 114, 0.12);
+  color: #FFB4AB;
+  text-decoration: line-through;
+  text-decoration-color: rgba(255, 123, 114, 0.6);
+}
+
+.diff-line.diff-add::before {
+  content: "+ ";
+  color: var(--diff-add);
+  font-weight: 700;
+}
+
+.diff-line.diff-del::before {
+  content: "− ";
+  color: var(--diff-del);
+  font-weight: 700;
+}
+
 .file-card pre {
   margin: 0;
   padding: 8px 10px;
@@ -921,6 +995,24 @@ img {
   color: #C7D0DE;
   user-select: text;
   -webkit-user-select: text;
+}
+
+.file-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border-1);
+}
+
+/* Умные кнопки под ответом ИИ */
+.msg-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0 4px;
 }
 
 /* Плавающие кнопки прыжка по ленте */
@@ -955,7 +1047,7 @@ img {
 }
 
 /* =========================================================================
-   9. НИЖНЯЯ ЗОНА ВВОДА
+   10. Нижняя зона ввода
    ========================================================================= */
 .input-zone {
   flex: 0 0 auto;
@@ -1114,7 +1206,6 @@ img {
   color: var(--text-2);
 }
 
-/* Подсветка оранжевым при перегрузе контекста */
 .context-sensor.overload {
   background: rgba(255, 162, 61, 0.12);
   border-color: var(--warning);
@@ -1242,6 +1333,11 @@ img {
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.expense-counter:active {
+  background: var(--surface-2);
 }
 
 .expense-sep {
@@ -1253,7 +1349,7 @@ img {
 }
 
 /* =========================================================================
-   10. НИЖНЯЯ НАВИГАЦИЯ (учёт safe-area-inset-bottom)
+   11. Нижняя навигация (safe-area-inset-bottom)
    ========================================================================= */
 .bottom-nav {
   flex: 0 0 auto;
@@ -1294,7 +1390,7 @@ img {
 }
 
 /* =========================================================================
-   11. МОДАЛЬНЫЕ ОКНА (полноэкранные)
+   12. Модальные окна (полноэкранные)
    ========================================================================= */
 .modal-overlay {
   position: fixed;
@@ -1391,7 +1487,68 @@ img {
 }
 
 /* =========================================================================
-   12. ВЫДВИЖНОЕ МЕНЮ (Drawer)
+   13. X-Ray предпросмотр (iframe + консоль + мост ошибки)
+   ========================================================================= */
+.preview-body {
+  position: relative;
+}
+
+.preview-iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  background: #0B0D12;
+}
+
+.preview-error-host {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(16px + var(--safe-bottom));
+  display: flex;
+  justify-content: center;
+  padding: 0 16px;
+}
+
+.preview-console {
+  flex: 0 0 auto;
+  max-height: 38vh;
+  display: flex;
+  flex-direction: column;
+  background: #0A0C10;
+  border-top: 1px solid var(--border-2);
+}
+
+.preview-console-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-1);
+}
+
+.preview-console-header .code-lang {
+  flex: 1 1 auto;
+}
+
+.preview-console-output {
+  flex: 1 1 auto;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  color: #C7D0DE;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* =========================================================================
+   14. Выдвижное меню (Drawer)
    ========================================================================= */
 .drawer-overlay {
   justify-content: flex-start;
@@ -1461,7 +1618,7 @@ img {
 }
 
 /* =========================================================================
-   13. ШТОРКА ПАМЯТИ (вкладки документов)
+   15. Шторка памяти (вкладки документов)
    ========================================================================= */
 .doc-tabs {
   flex: 0 0 auto;
@@ -1512,7 +1669,33 @@ img {
 }
 
 /* =========================================================================
-   14. ТОСТЫ УВЕДОМЛЕНИЙ (скрытый контейнер внизу)
+   16. Плашка «Сборка упала»
+   ========================================================================= */
+.build-plate {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  top: calc(var(--safe-top) + 56px);
+  z-index: 500;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  background: #3A1418;
+  border: 1px solid #7E2B33;
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-2);
+}
+
+.build-plate-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  color: #FFD3D3;
+}
+
+/* =========================================================================
+   17. Тосты и диагностический баннер
    ========================================================================= */
 #toast-container {
   position: fixed;
@@ -1553,9 +1736,6 @@ img {
 .toast.toast-warning { background: #33230B; border-color: #6B4A12; }
 .toast.toast-error   { background: #3A1418; border-color: #7E2B33; }
 
-/* =========================================================================
-   15. КРАСНЫЙ ДИАГНОСТИЧЕСКИЙ БАННЕР (глобальные сбои)
-   ========================================================================= */
 #global-error-banner {
   position: fixed;
   top: 0;
@@ -1629,7 +1809,7 @@ img {
 }
 
 /* =========================================================================
-   16. ПОЛОСЫ ПРОКРУТКИ
+   18. Полосы прокрутки
    ========================================================================= */
 * {
   scrollbar-width: thin;
@@ -1651,7 +1831,7 @@ img {
 }
 
 /* =========================================================================
-   17. АНИМАЦИИ
+   19. Анимации
    ========================================================================= */
 @keyframes caret-blink {
   0% { opacity: 1; }
@@ -1680,10 +1860,9 @@ img {
 }
 
 /* =========================================================================
-   18. АДАПТИВНОСТЬ И ДОПОЛНИТЕЛЬНЫЕ РЕЖИМЫ
+   20. Адаптивность и системные настройки
    ========================================================================= */
 
-/* Компактные экраны: чуть плотнее элементы управления */
 @media (max-height: 640px) {
   .app-header {
     padding-top: calc(4px + var(--safe-top));
@@ -1705,7 +1884,6 @@ img {
   }
 }
 
-/* Планшеты и большие экраны: ограничиваем только ширину модальных окон */
 @media (min-width: 760px) {
   .modal {
     border-left: 1px solid var(--border-1);
@@ -1717,7 +1895,6 @@ img {
   }
 }
 
-/* Ландшафтная ориентация: экономим вертикальное пространство */
 @media (orientation: landscape) and (max-height: 480px) {
   .room-tab {
     padding: 5px 9px;
@@ -1734,7 +1911,6 @@ img {
   }
 }
 
-/* Уважение к настройке «уменьшить движение» */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
