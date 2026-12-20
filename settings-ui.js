@@ -26,13 +26,8 @@ import {
   deleteKeyProfile,
   getActiveKeyId,
   setActiveKeyId,
-  getRoleConfig,
-  setRoleConfig,
   getTariffs,
-  saveTariff,
   getPanelParams,
-  savePanelParams,
-  applyPanelDefaults,
   exportDatabase,
   importDatabase,
   clearAllData,
@@ -42,7 +37,6 @@ import {
 
 import {
   setNativeHttpEnabled,
-  isNativeHttpEnabled,
   exportFileReliably
 } from './net.js';
 
@@ -63,7 +57,6 @@ import {
   setFxRates,
   isPricesInRubles,
   setPricesInRubles,
-  getPricingCurrency,
   CURRENCIES,
   DEFAULT_TARIFF_LABELS
 } from './economy.js';
@@ -107,9 +100,9 @@ function field(labelText, control, hint) {
   return wrapper;
 }
 
-function toast(message, type = 'info') {
+function toast(message, type = 'info', timeout) {
   if (window.MindForge && typeof window.MindForge.showToast === 'function') {
-    window.MindForge.showToast(message, type);
+    window.MindForge.showToast(message, type, timeout);
   }
 }
 
@@ -123,7 +116,8 @@ const INLINE_INPUT_STYLE =
 const settingsState = {
   activeKeyId: null,
   profile: null,
-  draft: null
+  draft: null,
+  profiles: []
 };
 
 /* =========================================================================
@@ -144,15 +138,28 @@ export async function openMindConstructor() {
   const modal = document.getElementById('modal-mind-constructor');
   if (!modal) return;
 
-  await loadSettingsState();
+  // Всегда перезагружаем состояние перед открытием: если профиль изменился
+  // (или создаётся впервые) — форма строится по актуальным данным,
+  // а не по пустому/устаревшему draft. Это чинит «пустой раздел».
+  try {
+    await loadSettingsState();
+  } catch (error) {
+    toast(`Не удалось загрузить настройки: ${error.message}`, 'error', 5000);
+  }
+
   renderMindConstructor();
   modal.hidden = false;
+  modal.scrollTop = 0;
+
+  const body = document.getElementById('mind-constructor-content');
+  if (body) body.scrollTop = 0;
 }
 
 async function loadSettingsState() {
   const activeKeyId = getActiveKeyId();
 
   if (!activeKeyId) {
+    // Автосоздание профиля при первом запуске
     const profile = await saveKeyProfile({
       name: 'Мой профиль AITUNNEL',
       preset: 'aitunnel',
@@ -162,6 +169,7 @@ async function loadSettingsState() {
     settingsState.activeKeyId = profile.id;
     settingsState.profile = profile;
     settingsState.draft = JSON.parse(JSON.stringify(profile));
+    settingsState.profiles = [profile];
     return;
   }
 
@@ -169,13 +177,19 @@ async function loadSettingsState() {
   settingsState.activeKeyId = activeKeyId;
   settingsState.profile = profile || null;
   settingsState.draft = profile ? JSON.parse(JSON.stringify(profile)) : null;
+
+  try {
+    settingsState.profiles = await listKeyProfiles();
+  } catch {
+    settingsState.profiles = settingsState.profile ? [settingsState.profile] : [];
+  }
 }
 
 /* =========================================================================
    4. Главный рендер конструктора
    ========================================================================= */
 
-async function renderMindConstructor() {
+function renderMindConstructor() {
   const container = document.getElementById('mind-constructor-content');
   if (!container) return;
 
@@ -183,7 +197,18 @@ async function renderMindConstructor() {
 
   if (!settingsState.draft) {
     container.appendChild(
-      h('div', { class: 'form-hint', text: 'Профиль ключа не найден. Создайте новый профиль через Мастер-путеводитель.' })
+      h('div', { class: 'form-hint', text: 'Профиль ключа не найден. Нажмите кнопку ниже, чтобы создать новый профиль.' })
+    );
+    container.appendChild(
+      h('button', {
+        type: 'button',
+        class: 'btn btn-primary',
+        text: '＋ Создать профиль ключа',
+        onclick: async () => {
+          await createNewKeyProfile('Новый профиль', 'aitunnel');
+          toast('Профиль создан — заполните поля и нажмите «Сохранить»', 'info', 5000);
+        }
+      })
     );
     return;
   }
@@ -201,6 +226,7 @@ async function renderMindConstructor() {
   container.appendChild(buildTariffsSection(draft));
   container.appendChild(buildNumericSection(draft));
   container.appendChild(buildTogglesSection(draft));
+  container.appendChild(buildEconomySection());
   container.appendChild(buildBackupSection());
   container.appendChild(buildSaveBar());
 }
@@ -233,22 +259,37 @@ function buildProfileSection(draft) {
   const section = h('section', { class: 'settings-section' });
   section.appendChild(h('h3', { class: 'settings-title', text: '🔐 Профиль ключа и шлюз' }));
 
-  const profiles = listKeyProfiles();
-  profiles.then((list) => {
-    for (const profile of list) {
-      const option = h('option', { value: profile.id, text: profile.name });
+  // Селектор профилей: заполняется ДО вставки в DOM из уже загруженного
+  // списка (settingsState.profiles), а не асинхронным «после» — это
+  // гарантированно даёт непустой выпадающий список.
+  const selector = h('select', { class: 'settings-select', 'aria-label': 'Профиль ключа', style: INLINE_INPUT_STYLE });
+
+  const profiles = settingsState.profiles && settingsState.profiles.length
+    ? settingsState.profiles
+    : settingsState.profile
+      ? [settingsState.profile]
+      : [];
+
+  if (!profiles.length) {
+    selector.appendChild(h('option', { value: '', text: '— нет профилей —' }));
+  } else {
+    for (const profile of profiles) {
+      const option = h('option', { value: profile.id, text: profile.name || 'Безымянный профиль' });
       if (profile.id === settingsState.activeKeyId) option.selected = true;
       selector.appendChild(option);
     }
-  });
-
-  const selector = h('select', { class: 'settings-select', 'aria-label': 'Профиль ключа' });
+  }
 
   selector.addEventListener('change', async () => {
+    if (!selector.value) return;
     setActiveKeyId(selector.value);
-    await loadSettingsState();
-    renderMindConstructor();
-    toast('Профиль ключа переключён', 'success');
+    try {
+      await loadSettingsState();
+      renderMindConstructor();
+      toast('Профиль ключа переключён', 'success');
+    } catch (error) {
+      toast(`Не удалось переключить профиль: ${error.message}`, 'error');
+    }
   });
 
   section.appendChild(field('Активный профиль', selector));
@@ -271,20 +312,26 @@ function buildProfileSection(draft) {
     style: INLINE_INPUT_STYLE
   });
   baseUrlInput.addEventListener('input', () => {
-    draft.baseUrl = baseUrlInput.value;
+    draft.baseUrl = baseUrlInput.value.trim();
   });
   section.appendChild(field('Base URL AI-шлюза', baseUrlInput));
 
   const apiKeyInput = h('input', {
     type: 'password',
-    placeholder: 'sk-... или другой ключ',
+    placeholder: 'sk-... или ключ площадки (один на все роли)',
     value: draft.apiKey || '',
     style: INLINE_INPUT_STYLE
   });
   apiKeyInput.addEventListener('input', () => {
-    draft.apiKey = apiKeyInput.value;
+    draft.apiKey = apiKeyInput.value.trim();
   });
-  section.appendChild(field('API-ключ шлюза', apiKeyInput));
+  section.appendChild(
+    field(
+      'API-ключ шлюза (общий для всех специалистов)',
+      apiKeyInput,
+      'Если это поле заполнено — ключ автоматически наследуется всеми ролями с пустыми полями.'
+    )
+  );
 
   const githubInput = h('input', {
     type: 'password',
@@ -293,7 +340,7 @@ function buildProfileSection(draft) {
     style: INLINE_INPUT_STYLE
   });
   githubInput.addEventListener('input', () => {
-    draft.githubToken = githubInput.value;
+    draft.githubToken = githubInput.value.trim();
   });
   section.appendChild(field('GitHub-токен (для коммитов)', githubInput));
 
@@ -323,7 +370,7 @@ function buildMindsSection(draft) {
     const roleBlock = h('div', { class: 'role-editor' });
     roleBlock.appendChild(h('h4', { class: 'role-title', text: `${ROLE_LABELS[role]} (${role})` }));
 
-    const presetsRow = h('div', { class: 'preset-row' });
+    const presetsRow = h('div', { class: 'preset-row', style: 'flex-wrap:wrap;' });
 
     for (const preset of Object.values(MIND_PRESETS)) {
       if (!preset.roles.includes(role)) continue;
@@ -343,7 +390,6 @@ function buildMindsSection(draft) {
     roleBlock.appendChild(presetsRow);
 
     const textarea = h('textarea', {
-      class: 'settings-textarea',
       rows: 6,
       placeholder: `Образ мышления для роли «${ROLE_LABELS[role]}»`,
       style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);resize:vertical;min-height:120px;'
@@ -361,7 +407,7 @@ function buildMindsSection(draft) {
       style: INLINE_INPUT_STYLE
     });
     roleBaseUrl.addEventListener('input', () => {
-      roleData.baseUrl = roleBaseUrl.value;
+      roleData.baseUrl = roleBaseUrl.value.trim();
     });
 
     const roleKey = h('input', {
@@ -371,14 +417,14 @@ function buildMindsSection(draft) {
       style: INLINE_INPUT_STYLE
     });
     roleKey.addEventListener('input', () => {
-      roleData.apiKey = roleKey.value;
+      roleData.apiKey = roleKey.value.trim();
     });
 
-    const roleRow = h('div', { class: 'role-row' });
+    const roleRow = h('div', { class: 'role-row', style: 'display:flex;flex-direction:column;gap:6px;' });
     roleRow.appendChild(field('Отдельный Base URL для роли', roleBaseUrl));
     roleRow.appendChild(field('Отдельный API-ключ для роли', roleKey));
-
     roleBlock.appendChild(roleRow);
+
     section.appendChild(roleBlock);
   }
 
@@ -393,7 +439,7 @@ function buildProvidersSection(draft) {
   const section = h('section', { class: 'settings-section' });
   section.appendChild(h('h3', { class: 'settings-title', text: '🌐 Шаблоны AI-площадок' }));
 
-  const row = h('div', { class: 'preset-row' });
+  const row = h('div', { class: 'preset-row', style: 'flex-wrap:wrap;' });
 
   for (const preset of Object.values(PROVIDER_PRESETS)) {
     const btn = h('button', {
@@ -449,7 +495,7 @@ function buildRolesSection(draft) {
     });
 
     input.addEventListener('input', () => {
-      roleData.modelId = input.value;
+      roleData.modelId = input.value.trim();
     });
 
     section.appendChild(field(`${ROLE_LABELS[role]} (${role})`, input));
@@ -490,7 +536,7 @@ function buildTariffsSection(draft) {
       style: INLINE_INPUT_STYLE
     });
     modelInput.addEventListener('input', () => {
-      tariffData.modelId = modelInput.value;
+      tariffData.modelId = modelInput.value.trim();
     });
 
     const inputPriceInput = h('input', {
@@ -605,7 +651,7 @@ function buildNumericSection(draft) {
     const block = h('div', { class: 'numeric-param' });
     block.appendChild(h('div', { class: 'numeric-label', text: param.label }));
 
-    const controlsRow = h('div', { class: 'numeric-controls' });
+    const controlsRow = h('div', { class: 'numeric-controls', style: 'display:flex;align-items:center;gap:8px;' });
 
     const range = h('input', {
       type: 'range',
@@ -760,7 +806,83 @@ function buildTogglesSection(draft) {
 }
 
 /* =========================================================================
-   12. Экспорт / импорт по выбранному пути
+   12. Валюты и курсы (мини-секция экономики)
+   ========================================================================= */
+
+function buildEconomySection() {
+  const section = h('section', { class: 'settings-section' });
+  section.appendChild(h('h3', { class: 'settings-title', text: '💱 Валюта и курсы' }));
+
+  const currencySelect = h('select', { style: INLINE_INPUT_STYLE });
+  for (const currency of Object.values(CURRENCIES)) {
+    const opt = h('option', { value: currency.code, text: `${currency.code} (${currency.symbol}) — ${currency.label}` });
+    if (currency.code === getCurrency()) opt.selected = true;
+    currencySelect.appendChild(opt);
+  }
+  currencySelect.addEventListener('change', () => {
+    try {
+      setCurrency(currencySelect.value);
+      toast('Валюта расчётов обновлена', 'success');
+    } catch (error) {
+      toast(`Ошибка: ${error.message}`, 'error');
+    }
+  });
+  section.appendChild(field('Расчётная валюта', currencySelect));
+
+  const rublesToggle = h('label', { class: 'toggle-row' });
+  const rublesCheckbox = h('input', { type: 'checkbox', class: 'toggle-checkbox' });
+  rublesCheckbox.checked = isPricesInRubles();
+  rublesCheckbox.addEventListener('change', () => {
+    setPricesInRubles(rublesCheckbox.checked);
+    toast(
+      rublesCheckbox.checked ? 'Цены считаются в рублях' : 'Цены считаются в выбранной валюте',
+      'info'
+    );
+  });
+
+  const rublesText = h('div', { class: 'toggle-text' });
+  rublesText.appendChild(h('div', { class: 'toggle-label', text: 'Цены тарифов — в рублях (AITUNNEL / Polza AI)' }));
+  rublesText.appendChild(
+    h('div', { class: 'form-hint', text: 'Отключите, если площадка выставляет счета в долларах или евро.' })
+  );
+
+  rublesToggle.appendChild(rublesCheckbox);
+  rublesToggle.appendChild(rublesText);
+  section.appendChild(rublesToggle);
+
+  const fx = getFxRates();
+  const usdInput = h('input', {
+    type: 'number',
+    step: '0.01',
+    min: '0',
+    value: String(fx.USD || 95),
+    style: 'width:110px;padding:6px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+  usdInput.addEventListener('change', () => {
+    setFxRates({ USD: Number(usdInput.value) || 95 });
+  });
+
+  const eurInput = h('input', {
+    type: 'number',
+    step: '0.01',
+    min: '0',
+    value: String(fx.EUR || 105),
+    style: 'width:110px;padding:6px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+  eurInput.addEventListener('change', () => {
+    setFxRates({ EUR: Number(eurInput.value) || 105 });
+  });
+
+  const fxRow = h('div', { class: 'role-row', style: 'display:flex;flex-direction:column;gap:6px;' });
+  fxRow.appendChild(field('Курс: рублей за 1 USD', usdInput));
+  fxRow.appendChild(field('Курс: рублей за 1 EUR', eurInput));
+  section.appendChild(fxRow);
+
+  return section;
+}
+
+/* =========================================================================
+   13. Экспорт / импорт по выбранному пути
    ========================================================================= */
 
 function buildBackupSection() {
@@ -773,7 +895,7 @@ function buildBackupSection() {
     })
   );
 
-  const exportRow = h('div', { class: 'preset-row' });
+  const exportRow = h('div', { class: 'preset-row', style: 'flex-wrap:wrap;' });
 
   const exportPlainBtn = h('button', {
     type: 'button',
@@ -841,6 +963,7 @@ function buildBackupSection() {
       settingsState.activeKeyId = null;
       settingsState.profile = null;
       settingsState.draft = null;
+      settingsState.profiles = [];
       await loadSettingsState();
       renderMindConstructor();
       toast('Все данные удалены', 'success');
@@ -891,11 +1014,11 @@ async function exportBackup(withPassword) {
 }
 
 /* =========================================================================
-   13. Сохранение
+   14. Сохранение
    ========================================================================= */
 
 function buildSaveBar() {
-  const bar = h('div', { class: 'save-bar' });
+  const bar = h('div', { class: 'save-bar', style: 'position:sticky;bottom:0;background:#10131B;border-top:1px solid var(--border-1);padding:8px;display:flex;gap:6px;' });
 
   const saveBtn = h('button', {
     type: 'button',
@@ -907,7 +1030,7 @@ function buildSaveBar() {
   const resetBtn = h('button', {
     type: 'button',
     class: 'btn btn-ghost',
-    text: '↩ Сбросить изменения'
+    text: '↩ Сбросить'
   });
   resetBtn.addEventListener('click', async () => {
     await loadSettingsState();
@@ -928,12 +1051,14 @@ async function saveAllSettings() {
 
   const draft = settingsState.draft;
 
-  // Правило «без ругани при пустых полях»
+  // Правило «без ругани при пустых полях» — только для modelId
   for (const role of ROLE_IDS) {
     const roleData = ensureRole(draft, role);
     if (!roleData.modelId) {
       roleData.modelId = DEFAULT_FALLBACK_MODEL;
     }
+    // Поля apiKey и baseUrl ролей НЕ трогаем: пустое = наследование
+    // из профиля (см. sanitizeKey в ai.js)
   }
   for (const tariffId of TARIFF_IDS) {
     const tariffData = ensureTariff(draft, tariffId);
@@ -962,7 +1087,7 @@ async function saveAllSettings() {
 }
 
 /* =========================================================================
-   14. Публичное API
+   15. Публичное API
    ========================================================================= */
 
 export async function refreshSettings() {
@@ -994,6 +1119,7 @@ export async function deleteActiveKeyProfile() {
   settingsState.activeKeyId = null;
   settingsState.profile = null;
   settingsState.draft = null;
+  settingsState.profiles = [];
   await loadSettingsState();
   renderMindConstructor();
   toast('Профиль ключа удалён', 'success');
