@@ -1,27 +1,35 @@
 /* =========================================================================
    db.js — слой локального хранения MindForge (IndexedDB)
    -------------------------------------------------------------------------
-   Структура базы «mindforge-db» (version 1):
-     • keys       — глобальный пул профилей AI-шлюзов и GitHub-токенов
-                    (1 ключ используется для множества проектов). Внутри профиля
-                    хранятся: пресет площадки, Base URL, API-ключ, GitHub-токен,
-                    настройки всех 5 ролей (theorist, technician, doctor, direct,
-                    router), 4 кастомных тарифа и параметры Пульта ИИ.
-     • projects   — профили репозиториев + Паспорт проекта + раздельный учёт
-                    расходов токенов и денег по 4 комнатам и общий итог.
-     • sessions   — независимые ветки чатов с жёстким разделением по 4 комнатам,
-                    черновики обрывов стриминга и статусы выполнения.
-     • snapshots  — версии файлов перед коммитами (до 50 на проект) для отката.
+   Структура базы «mindforge-db» (version 2):
+     • keys        — глобальный пул профилей AI-шлюзов и GitHub-токенов
+                     (1 ключ используется для множества проектов).
+     • projects    — профили репозиториев + Паспорт проекта + раздельный учёт
+                     расходов по 4 комнатам и общий итог.
+     • sessions    — независимые ветки чатов по 4 комнатам, черновики обрывов
+                     стриминга и статусы выполнения.
+     • checkpoints — УМНОЕ КОЛЬЦО АВТОСОХРАНЕНИЯ (строго фиксированного размера):
+                     - rolling_checkpoints — кольцо из 10 последних рабочих
+                       точек (перезапись самого старого слота при 11-й);
+                     - pinned_milestones   — до 3 «золотых вех» ⭐, которые
+                       кольцо автоочистки никогда не трогает.
+     • crash_slots — АВАРИЙНЫЙ «ГОРЯЧИЙ СЛОТ» (1 на проект): перезаписывается
+                     на лету при каждом куске стриминга; переживает вылет.
+     • receipts    — журнал чеков: последние 25 запросов проекта с ценой.
+   Стратегия «без захламления»: количество записей жёстко ограничено,
+   самые старые слоты перезаписываются автоматически.
    ========================================================================= */
 
 export const DB_NAME = 'mindforge-db';
-export const DB_VERSION = 1;
+export const DB_VERSION = 2;
 
 export const STORES = Object.freeze({
   KEYS: 'keys',
   PROJECTS: 'projects',
   SESSIONS: 'sessions',
-  SNAPSHOTS: 'snapshots'
+  CHECKPOINTS: 'checkpoints',
+  CRASH_SLOTS: 'crash_slots',
+  RECEIPTS: 'receipts'
 });
 
 /** 4 изолированные комнаты чата. */
@@ -33,10 +41,18 @@ export const ROLE_IDS = Object.freeze(['theorist', 'technician', 'doctor', 'dire
 /** 4 кастомных тарифа. */
 export const TARIFF_IDS = Object.freeze(['econom', 'expert', 'pro', 'master']);
 
+/** Размер кольца рабочих точек на проект. */
+export const MAX_ROLLING_CHECKPOINTS = 10;
+
+/** Максимум «золотых вех» ⭐ на проект. */
+export const MAX_PINNED_MILESTONES = 3;
+
+/** Журнал чеков: сколько последних запросов хранить на проект. */
+export const MAX_RECEIPTS_PER_PROJECT = 25;
+
 const ACTIVE_KEY_STORAGE = 'mindforge.activeKeyId';
 const STORAGE_PREFIX = 'mindforge.';
 const ACTIVE_SESSION_PREFIX = 'mindforge.activeSession.';
-const MAX_SNAPSHOTS_PER_PROJECT = 50;
 
 const SESSION_TITLES = Object.freeze({
   theorist: 'Идеи и ТЗ',
@@ -113,8 +129,8 @@ function mergeDefaults(target, defaults) {
   return result;
 }
 
-function roundMoney(value) {
-  return Math.round(value * 1e6) / 1e6;
+function round6(value) {
+  return Math.round((Number(value) || 0) * 1e6) / 1e6;
 }
 
 /** Генератор устойчивых уникальных идентификаторов. */
@@ -160,10 +176,56 @@ function openDB() {
         sessions.createIndex('by_project_room', ['projectId', 'room'], { unique: false });
       }
 
-      if (!db.objectStoreNames.contains(STORES.SNAPSHOTS)) {
-        const snapshots = db.createObjectStore(STORES.SNAPSHOTS, { keyPath: 'id' });
-        snapshots.createIndex('by_project', 'projectId', { unique: false });
-        snapshots.createIndex('by_project_created', ['projectId', 'createdAt'], { unique: false });
+      if (!db.objectStoreNames.contains(STORES.CHECKPOINTS)) {
+        const checkpoints = db.createObjectStore(STORES.CHECKPOINTS, { keyPath: 'id' });
+        checkpoints.createIndex('by_project', 'projectId', { unique: false });
+        checkpoints.createIndex('by_project_kind', ['projectId', 'kind'], { unique: false });
+        checkpoints.createIndex('by_project_created', ['projectId', 'createdAt'], { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.CRASH_SLOTS)) {
+        db.createObjectStore(STORES.CRASH_SLOTS, { keyPath: 'projectId' });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.RECEIPTS)) {
+        const receipts = db.createObjectStore(STORES.RECEIPTS, { keyPath: 'id' });
+        receipts.createIndex('by_project', 'projectId', { unique: false });
+        receipts.createIndex('by_project_created', ['projectId', 'createdAt'], { unique: false });
+      }
+
+      /* Миграция со схемы v1: старые snapshots переносятся в кольцо
+         rolling-чекпоинтов, старое хранилище очищается и удаляется,
+         чтобы память телефона не дублировалась. */
+      if (db.objectStoreNames.contains('snapshots')) {
+        const tx = request.transaction;
+        const oldStore = tx.objectStore('snapshots');
+        const newStore = tx.objectStore(STORES.CHECKPOINTS);
+
+        const copyRequest = oldStore.getAll();
+        copyRequest.onsuccess = () => {
+          const records = copyRequest.result || [];
+          for (const snapshot of records) {
+            const files = normalizeFiles(snapshot.files || []);
+            newStore.put({
+              id: snapshot.id || createId('cp'),
+              projectId: snapshot.projectId,
+              kind: 'rolling',
+              label: snapshot.label || 'Рабочая точка (перенесена)',
+              files,
+              fileCount: files.length,
+              bytes: files.reduce((sum, file) => sum + file.content.length, 0),
+              createdAt: snapshot.createdAt || nowIso(),
+              pinnedAt: null
+            });
+          }
+
+          oldStore.clear();
+          try {
+            db.deleteObjectStore('snapshots');
+          } catch {
+            /* хранилище остаётся пустым — не критично */
+          }
+        };
       }
     };
 
@@ -528,7 +590,7 @@ export async function addExpense(projectId, room, usage = {}) {
     bucket.tokensIn += tokensIn;
     bucket.tokensOut += tokensOut;
     bucket.requests += requests;
-    bucket.cost = roundMoney(bucket.cost + cost);
+    bucket.cost = round6(bucket.cost + cost);
   };
 
   applyUsage(project.expenses.total);
@@ -872,7 +934,7 @@ export async function clearStreamDraft(sessionId) {
 /**
  * Сброс зависших статусов при старте приложения:
  * все сессии с не-idle статусом переводятся в 'idle',
- * флаги streaming у сообщений снимаются, черновики сохраняются.
+ * флаги streaming у сообщений снимаются.
  */
 export async function resetStuckStatuses() {
   const sessions = await getAllFrom(STORES.SESSIONS);
@@ -908,7 +970,12 @@ export async function resetStuckStatuses() {
 }
 
 /* =========================================================================
-   6. Хранилище SNAPSHOTS — версии файлов перед коммитами (Rollback)
+   6. Умное кольцо автосохранения (checkpoints + pinned milestones)
+   -------------------------------------------------------------------------
+   Уровень 2: кольцо из 10 rolling-точек — снимок затронутых файлов
+   перед каждым успешным коммитом; при переполнении самый старый слот
+   перезаписывается. Уровень 3: до 3 «золотых вех» ⭐ (kind='pinned'),
+   которые автоочистка не трогает.
    ========================================================================= */
 
 function normalizeFiles(files) {
@@ -934,95 +1001,281 @@ function normalizeFiles(files) {
   return [];
 }
 
+function buildCheckpointRecord(projectId, kind, files, label) {
+  const normalized = normalizeFiles(files);
+  return {
+    id: createId(kind === 'pinned' ? 'pin' : 'cp'),
+    projectId,
+    kind,
+    label: String(label || (kind === 'pinned' ? '⭐ Золотая веха' : 'Рабочая точка')),
+    files: normalized,
+    fileCount: normalized.length,
+    bytes: normalized.reduce((sum, file) => sum + file.content.length, 0),
+    createdAt: nowIso(),
+    pinnedAt: kind === 'pinned' ? nowIso() : null
+  };
+}
+
+/** Урезать кольцо rolling-точек проекта до keepMax (самые старые удаляются). */
+export async function pruneRollingCheckpoints(projectId, keepMax = MAX_ROLLING_CHECKPOINTS) {
+  const rolling = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [projectId, 'rolling']);
+  const sorted = rolling.sort((a, b) =>
+    String(a.createdAt).localeCompare(String(b.createdAt))
+  );
+  const excess = sorted.length - keepMax;
+  if (excess <= 0) return 0;
+
+  const toDelete = sorted.slice(0, excess);
+  await Promise.all(toDelete.map((cp) => deleteRecord(STORES.CHECKPOINTS, cp.id)));
+  return excess;
+}
+
 /**
- * Создать снимок файлов перед коммитом.
- * Автоматически поддерживает лимит: не более 50 снимков на проект
- * (самые старые удаляются).
+ * Создать рабочую точку в кольце (уровень 2).
+ * Автоматически освобождает слот: кольцо никогда не превышает 10 записей.
  */
-export async function createSnapshot(projectId, files, label = '') {
+export async function createCheckpoint(projectId, files, label = '') {
   const project = await getProject(projectId);
   if (!project) {
     throw new Error(`Проект «${projectId}» не найден`);
   }
 
-  const normalizedFiles = normalizeFiles(files);
-  const bytes = normalizedFiles.reduce((sum, file) => sum + file.content.length, 0);
+  await pruneRollingCheckpoints(projectId, MAX_ROLLING_CHECKPOINTS - 1);
 
-  // Оставляем место для нового снимка: 49 + 1 = 50 максимум.
-  await pruneSnapshots(projectId, MAX_SNAPSHOTS_PER_PROJECT - 1);
-
-  const snapshot = {
-    id: createId('snap'),
-    projectId,
-    files: normalizedFiles,
-    label: String(label || ''),
-    fileCount: normalizedFiles.length,
-    bytes,
-    createdAt: nowIso()
-  };
-
-  await putRecord(STORES.SNAPSHOTS, snapshot);
-  return snapshot;
+  const checkpoint = buildCheckpointRecord(projectId, 'rolling', files, label || 'Рабочая точка');
+  await putRecord(STORES.CHECKPOINTS, checkpoint);
+  return checkpoint;
 }
 
-/** Список снимков проекта (сначала новые). */
-export async function listSnapshots(projectId) {
-  const snapshots = await getAllFrom(STORES.SNAPSHOTS, 'by_project', projectId);
-  return snapshots.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+/** Список всех точек проекта (rolling + pinned), сначала новые. */
+export async function listCheckpoints(projectId) {
+  const all = await getAllFrom(STORES.CHECKPOINTS, 'by_project', projectId);
+  return all.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
-/** Получить снимок по id. */
-export async function getSnapshot(snapshotId) {
-  return getRecord(STORES.SNAPSHOTS, snapshotId);
+/** Список только rolling-точек (кольцо). */
+export async function listRollingCheckpoints(projectId) {
+  const rolling = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [projectId, 'rolling']);
+  return rolling.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
-/** Удалить снимок. */
-export async function deleteSnapshot(snapshotId) {
-  await deleteRecord(STORES.SNAPSHOTS, snapshotId);
+/** Список только закреплённых «золотых вех» ⭐. */
+export async function listPinnedMilestones(projectId) {
+  const pinned = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [projectId, 'pinned']);
+  return pinned.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
-/** Вернуть файлы снимка для мгновенного отката (Rollback). */
-export async function restoreSnapshot(snapshotId) {
-  const snapshot = await getSnapshot(snapshotId);
-  if (!snapshot) {
-    throw new Error(`Снимок «${snapshotId}» не найден`);
+/** Получить чекпоинт по id. */
+export async function getCheckpoint(checkpointId) {
+  return getRecord(STORES.CHECKPOINTS, checkpointId);
+}
+
+/** Удалить чекпоинт (rolling или pinned). */
+export async function deleteCheckpoint(checkpointId) {
+  await deleteRecord(STORES.CHECKPOINTS, checkpointId);
+}
+
+/** Вернуть файлы чекпоинта для мгновенного отката (Rollback). */
+export async function restoreCheckpoint(checkpointId) {
+  const checkpoint = await getCheckpoint(checkpointId);
+  if (!checkpoint) {
+    throw new Error(`Точка «${checkpointId}» не найдена`);
   }
-  return deepClone(snapshot.files);
+  return deepClone(checkpoint.files || []);
 }
 
-/** Урезать старые снимки проекта до значения keepMax (по умолчанию 50). */
-export async function pruneSnapshots(projectId, keepMax = MAX_SNAPSHOTS_PER_PROJECT) {
-  const snapshots = await getAllFrom(STORES.SNAPSHOTS, 'by_project', projectId);
-  const sorted = snapshots.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
-  const excess = sorted.length - keepMax;
+/**
+ * Закрепить точку как «золотую веху» ⭐ (не более 3 на проект).
+ * Закреплённая веха исключается из кольца автоочистки навсегда.
+ */
+export async function pinCheckpoint(checkpointId) {
+  const checkpoint = await getCheckpoint(checkpointId);
+  if (!checkpoint) {
+    throw new Error(`Точка «${checkpointId}» не найдена`);
+  }
+  if (checkpoint.kind === 'pinned') {
+    return checkpoint;
+  }
 
-  if (excess <= 0) return 0;
+  const pinned = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [
+    checkpoint.projectId,
+    'pinned'
+  ]);
+  if (pinned.length >= MAX_PINNED_MILESTONES) {
+    throw new Error(
+      `Лимит «золотых вех»: не более ${MAX_PINNED_MILESTONES} на проект. Снимите ⭐ с одной из вех.`
+    );
+  }
 
-  const toDelete = sorted.slice(0, excess);
-  await Promise.all(toDelete.map((snapshot) => deleteRecord(STORES.SNAPSHOTS, snapshot.id)));
-  return excess;
+  checkpoint.kind = 'pinned';
+  checkpoint.pinnedAt = nowIso();
+  await putRecord(STORES.CHECKPOINTS, checkpoint);
+  return checkpoint;
+}
+
+/** Снять ⭐ и вернуть точку в обычное кольцо (с освобождением слота). */
+export async function unpinCheckpoint(checkpointId) {
+  const checkpoint = await getCheckpoint(checkpointId);
+  if (!checkpoint) {
+    throw new Error(`Точка «${checkpointId}» не найдена`);
+  }
+  if (checkpoint.kind === 'rolling') {
+    return checkpoint;
+  }
+
+  await pruneRollingCheckpoints(checkpoint.projectId, MAX_ROLLING_CHECKPOINTS - 1);
+
+  checkpoint.kind = 'rolling';
+  checkpoint.pinnedAt = null;
+  await putRecord(STORES.CHECKPOINTS, checkpoint);
+  return checkpoint;
+}
+
+/**
+ * Сразу создать закреплённую «золотую веху» ⭐ из набора файлов
+ * (например, после удачной сборки — одной кнопкой в интерфейсе).
+ */
+export async function createPinnedMilestone(projectId, files, label = '⭐ Золотая веха') {
+  const project = await getProject(projectId);
+  if (!project) {
+    throw new Error(`Проект «${projectId}» не найден`);
+  }
+
+  const pinned = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [projectId, 'pinned']);
+  if (pinned.length >= MAX_PINNED_MILESTONES) {
+    throw new Error(
+      `Лимит «золотых вех»: не более ${MAX_PINNED_MILESTONES} на проект. Снимите ⭐ с одной из вех.`
+    );
+  }
+
+  const milestone = buildCheckpointRecord(projectId, 'pinned', files, label);
+  await putRecord(STORES.CHECKPOINTS, milestone);
+  return milestone;
 }
 
 /* =========================================================================
-   7. Полная очистка данных проекта
+   7. Аварийный «Горячий слот» (crash_slot) — уровень 1 защиты
+   -------------------------------------------------------------------------
+   Один слот на проект, перезаписывается на лету при каждом куске стриминга
+   и перед нажатием «Запушить». Переживает вылет приложения и перезагрузку
+   телефона: при следующем запуске app.js предлагает восстановление.
    ========================================================================= */
 
 /**
- * Полный сброс проекта: удаляет сам проект, все его ветки чатов и все снимки,
+ * Перезаписать горячий слот проекта (upsert — копии не плодятся).
+ */
+export async function saveCrashSlot(projectId, text, meta = {}) {
+  if (!projectId) {
+    throw new Error('saveCrashSlot: требуется projectId');
+  }
+
+  const record = {
+    projectId,
+    text: String(text ?? ''),
+    meta: deepClone(meta || {}),
+    savedAt: nowIso()
+  };
+
+  const db = await openDB();
+  const tx = db.transaction(STORES.CRASH_SLOTS, 'readwrite');
+  tx.objectStore(STORES.CRASH_SLOTS).put(record);
+  await transactionDone(tx);
+  return record;
+}
+
+/** Содержимое горячего слота проекта (или undefined). */
+export async function getCrashSlot(projectId) {
+  const db = await openDB();
+  const tx = db.transaction(STORES.CRASH_SLOTS, 'readonly');
+  return requestToPromise(tx.objectStore(STORES.CRASH_SLOTS).get(projectId));
+}
+
+/** Очистить горячий слот (после успешного завершения или восстановления). */
+export async function clearCrashSlot(projectId) {
+  const db = await openDB();
+  const tx = db.transaction(STORES.CRASH_SLOTS, 'readwrite');
+  tx.objectStore(STORES.CRASH_SLOTS).delete(projectId);
+  await transactionDone(tx);
+}
+
+/** Все горячие слоты — для стартового сканирования восстановления в app.js. */
+export async function listCrashSlots() {
+  return getAllFrom(STORES.CRASH_SLOTS);
+}
+
+/* =========================================================================
+   8. Журнал чеков (receipts) — последние 25 запросов проекта
+   ========================================================================= */
+
+/**
+ * Добавить чек запроса: время, роль, модель, токены и стоимость в валюте.
+ * Журнал жёстко ограничен 25 записями — старые чеки перезаписываются.
+ */
+export async function addReceipt(projectId, receipt = {}) {
+  if (!projectId) {
+    throw new Error('addReceipt: требуется projectId');
+  }
+
+  const record = {
+    id: createId('rcp'),
+    projectId,
+    room: receipt.room || 'direct',
+    model: String(receipt.model || ''),
+    tariffLabel: String(receipt.tariffLabel || ''),
+    tokensIn: Math.max(0, Math.round(Number(receipt.tokensIn) || 0)),
+    tokensOut: Math.max(0, Math.round(Number(receipt.tokensOut) || 0)),
+    cost: round6(Number(receipt.cost) || 0),
+    currency: receipt.currency || 'RUB',
+    createdAt: receipt.createdAt || nowIso()
+  };
+
+  await putRecord(STORES.RECEIPTS, record);
+
+  // Кольцевая чистка: строго 25 последних чеков на проект
+  const all = await getAllFrom(STORES.RECEIPTS, 'by_project', projectId);
+  const sorted = all.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+  const excess = sorted.length - MAX_RECEIPTS_PER_PROJECT;
+  if (excess > 0) {
+    const toDelete = sorted.slice(0, excess);
+    await Promise.all(toDelete.map((item) => deleteRecord(STORES.RECEIPTS, item.id)));
+  }
+
+  return record;
+}
+
+/** Журнал чеков проекта (сначала новые). */
+export async function getReceipts(projectId) {
+  const all = await getAllFrom(STORES.RECEIPTS, 'by_project', projectId);
+  return all.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
+/** Очистить журнал чеков проекта. */
+export async function clearReceipts(projectId) {
+  const all = await getAllFrom(STORES.RECEIPTS, 'by_project', projectId);
+  await Promise.all(all.map((item) => deleteRecord(STORES.RECEIPTS, item.id)));
+  return all.length;
+}
+
+/* =========================================================================
+   9. Полная очистка данных проекта
+   ========================================================================= */
+
+/**
+ * Полный сброс проекта: удаляет сам проект, все его ветки чатов,
+ * все точки кольца (включая «золотые вехи»), горячий слот и журнал чеков,
  * а также локальные ссылки на активные сессии этого проекта.
  */
 export async function purgeProjectData(projectId) {
   const db = await openDB();
-  const result = { project: 0, sessions: 0, snapshots: 0 };
+  const result = { project: 0, sessions: 0, checkpoints: 0, crashSlots: 0, receipts: 0 };
 
   await new Promise((resolve, reject) => {
     const tx = db.transaction(
-      [STORES.PROJECTS, STORES.SESSIONS, STORES.SNAPSHOTS],
+      [STORES.PROJECTS, STORES.SESSIONS, STORES.CHECKPOINTS, STORES.CRASH_SLOTS, STORES.RECEIPTS],
       'readwrite'
     );
 
-    const projectsStore = tx.objectStore(STORES.PROJECTS);
-    projectsStore.delete(projectId);
+    tx.objectStore(STORES.PROJECTS).delete(projectId);
     result.project = 1;
 
     const sessionsStore = tx.objectStore(STORES.SESSIONS);
@@ -1030,19 +1283,26 @@ export async function purgeProjectData(projectId) {
     sessionsRequest.onsuccess = () => {
       const keys = sessionsRequest.result || [];
       result.sessions = keys.length;
-      for (const key of keys) {
-        sessionsStore.delete(key);
-      }
+      for (const key of keys) sessionsStore.delete(key);
     };
 
-    const snapshotsStore = tx.objectStore(STORES.SNAPSHOTS);
-    const snapshotsRequest = snapshotsStore.index('by_project').getAllKeys(projectId);
-    snapshotsRequest.onsuccess = () => {
-      const keys = snapshotsRequest.result || [];
-      result.snapshots = keys.length;
-      for (const key of keys) {
-        snapshotsStore.delete(key);
-      }
+    const checkpointsStore = tx.objectStore(STORES.CHECKPOINTS);
+    const checkpointsRequest = checkpointsStore.index('by_project').getAllKeys(projectId);
+    checkpointsRequest.onsuccess = () => {
+      const keys = checkpointsRequest.result || [];
+      result.checkpoints = keys.length;
+      for (const key of keys) checkpointsStore.delete(key);
+    };
+
+    tx.objectStore(STORES.CRASH_SLOTS).delete(projectId);
+    result.crashSlots = 1;
+
+    const receiptsStore = tx.objectStore(STORES.RECEIPTS);
+    const receiptsRequest = receiptsStore.index('by_project').getAllKeys(projectId);
+    receiptsRequest.onsuccess = () => {
+      const keys = receiptsRequest.result || [];
+      result.receipts = keys.length;
+      for (const key of keys) receiptsStore.delete(key);
     };
 
     tx.oncomplete = () => resolve(result);
@@ -1073,7 +1333,7 @@ export async function deleteProject(projectId) {
 }
 
 /* =========================================================================
-   8. Экспорт / импорт всей базы (AES-GCM через Web Crypto API)
+   10. Экспорт / импорт всей базы (AES-GCM через Web Crypto API)
    ========================================================================= */
 
 const PBKDF2_ITERATIONS = 150000;
@@ -1192,7 +1452,6 @@ function collectActiveSessions() {
 
 function restoreActiveSessions(map) {
   try {
-    // Сначала убираем текущие ссылки, затем восстанавливаем из архива.
     const currentKeys = [];
     for (let i = 0; i < localStorage.length; i += 1) {
       const key = localStorage.key(i);
@@ -1215,23 +1474,24 @@ function restoreActiveSessions(map) {
 }
 
 /**
- * Экспорт всей базы.
- * При передаче options.passphrase возвращает зашифрованный конверт
- * (AES-GCM + PBKDF2-SHA-256), иначе — обычный JSON-объект.
+ * Экспорт всей базы (6 хранилищ, включая кольцо чекпоинтов, горячие слоты
+ * и журнал чеков). При options.passphrase — шифрование AES-GCM.
  */
 export async function exportDatabase(options = {}) {
-  const [keys, projects, sessions, snapshots] = await Promise.all([
+  const [keys, projects, sessions, checkpoints, crashSlots, receipts] = await Promise.all([
     getAllFrom(STORES.KEYS),
     getAllFrom(STORES.PROJECTS),
     getAllFrom(STORES.SESSIONS),
-    getAllFrom(STORES.SNAPSHOTS)
+    getAllFrom(STORES.CHECKPOINTS),
+    getAllFrom(STORES.CRASH_SLOTS),
+    getAllFrom(STORES.RECEIPTS)
   ]);
 
   const snapshot = {
     format: 'mindforge-db',
-    version: 1,
+    version: 2,
     exportedAt: nowIso(),
-    data: { keys, projects, sessions, snapshots },
+    data: { keys, projects, sessions, checkpoints, crashSlots, receipts },
     meta: {
       activeKeyId: getActiveKeyId(),
       activeSessions: collectActiveSessions()
@@ -1245,7 +1505,7 @@ export async function exportDatabase(options = {}) {
     const envelope = await encryptJSON(snapshot, String(options.passphrase));
     return {
       format: 'mindforge-db',
-      version: 1,
+      version: 2,
       encrypted: true,
       ...envelope
     };
@@ -1256,28 +1516,36 @@ export async function exportDatabase(options = {}) {
 
 async function replaceAllData(data) {
   const db = await openDB();
-  const stores = [
+
+  const storeDefs = [
     [STORES.KEYS, Array.isArray(data.keys) ? data.keys : []],
     [STORES.PROJECTS, Array.isArray(data.projects) ? data.projects : []],
     [STORES.SESSIONS, Array.isArray(data.sessions) ? data.sessions : []],
-    [STORES.SNAPSHOTS, Array.isArray(data.snapshots) ? data.snapshots : []]
+    [STORES.CHECKPOINTS, Array.isArray(data.checkpoints) ? data.checkpoints : []],
+    [STORES.CRASH_SLOTS, Array.isArray(data.crashSlots) ? data.crashSlots : []],
+    [STORES.RECEIPTS, Array.isArray(data.receipts) ? data.receipts : []]
   ];
 
   const counts = {};
+  const storeNames = storeDefs.map(([name]) => name);
+  if (db.objectStoreNames.contains('snapshots')) {
+    storeNames.push('snapshots'); // остаток старой схемы — очищаем
+  }
 
   await new Promise((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.KEYS, STORES.PROJECTS, STORES.SESSIONS, STORES.SNAPSHOTS],
-      'readwrite'
-    );
+    const tx = db.transaction(storeNames, 'readwrite');
 
-    for (const [storeName, records] of stores) {
+    for (const [storeName, records] of storeDefs) {
       const store = tx.objectStore(storeName);
       store.clear();
       for (const record of records) {
         store.put(record);
       }
       counts[storeName] = records.length;
+    }
+
+    if (db.objectStoreNames.contains('snapshots')) {
+      tx.objectStore('snapshots').clear();
     }
 
     tx.oncomplete = () => resolve(counts);
@@ -1289,9 +1557,8 @@ async function replaceAllData(data) {
 }
 
 /**
- * Импорт всей базы из строки или объекта.
- * source — результат exportDatabase (plain JSON или зашифрованный конверт).
- * options.passphrase — пароль для зашифрованного архива.
+ * Импорт всей базы из строки или объекта (в т.ч. старых архивов v1
+ * с хранилищем snapshots — они конвертируются в кольцо чекпоинтов).
  */
 export async function importDatabase(source, options = {}) {
   let parsed = source;
@@ -1318,7 +1585,25 @@ export async function importDatabase(source, options = {}) {
     throw new Error('Это не архив MindForge (mindforge-db)');
   }
 
-  const counts = await replaceAllData(parsed.data || {});
+  const data = parsed.data || {};
+
+  // Старые архивы v1: snapshots → rolling checkpoints
+  if (Array.isArray(data.snapshots) && data.snapshots.length) {
+    const converted = data.snapshots.map((snapshot) => ({
+      id: snapshot.id || createId('cp'),
+      projectId: snapshot.projectId,
+      kind: 'rolling',
+      label: snapshot.label || 'Рабочая точка (из архива)',
+      files: normalizeFiles(snapshot.files || []),
+      fileCount: (snapshot.files || []).length,
+      bytes: 0,
+      createdAt: snapshot.createdAt || nowIso(),
+      pinnedAt: null
+    }));
+    data.checkpoints = [...(data.checkpoints || []), ...converted];
+  }
+
+  const counts = await replaceAllData(data);
 
   if (parsed.meta) {
     if (parsed.meta.activeKeyId) {
@@ -1330,16 +1615,15 @@ export async function importDatabase(source, options = {}) {
   return counts;
 }
 
-/** Полная очистка всех данных MindForge (4 хранилища + localStorage-ссылки). */
+/** Полная очистка всех данных MindForge (все хранилища + localStorage-ссылки). */
 export async function clearAllData() {
   const db = await openDB();
 
+  const storeNames = Array.from(db.objectStoreNames);
+
   await new Promise((resolve, reject) => {
-    const tx = db.transaction(
-      [STORES.KEYS, STORES.PROJECTS, STORES.SESSIONS, STORES.SNAPSHOTS],
-      'readwrite'
-    );
-    for (const storeName of [STORES.KEYS, STORES.PROJECTS, STORES.SESSIONS, STORES.SNAPSHOTS]) {
+    const tx = db.transaction(storeNames, 'readwrite');
+    for (const storeName of storeNames) {
       tx.objectStore(storeName).clear();
     }
     tx.oncomplete = () => resolve();
@@ -1363,11 +1647,13 @@ export async function clearAllData() {
 
 /** Статистика хранилища: количество записей и оценка занятия диска. */
 export async function getStorageStats() {
-  const [keys, projects, sessions, snapshots] = await Promise.all([
+  const [keys, projects, sessions, checkpoints, crashSlots, receipts] = await Promise.all([
     getAllFrom(STORES.KEYS),
     getAllFrom(STORES.PROJECTS),
     getAllFrom(STORES.SESSIONS),
-    getAllFrom(STORES.SNAPSHOTS)
+    getAllFrom(STORES.CHECKPOINTS),
+    getAllFrom(STORES.CRASH_SLOTS),
+    getAllFrom(STORES.RECEIPTS)
   ]);
 
   let estimate = null;
@@ -1385,8 +1671,39 @@ export async function getStorageStats() {
       keys: keys.length,
       projects: projects.length,
       sessions: sessions.length,
-      snapshots: snapshots.length
+      checkpoints: checkpoints.length,
+      crashSlots: crashSlots.length,
+      receipts: receipts.length
     },
     estimate
   };
+}
+
+/* =========================================================================
+   11. Совместимость: старые имена снапшотов → новое кольцо
+   -------------------------------------------------------------------------
+   Активные модули используют createCheckpoint / restoreCheckpoint напрямую.
+   Алиасы оставлены, чтобы промежуточные сборки не падали на импортах.
+   ========================================================================= */
+
+export const createSnapshot = createCheckpoint;
+
+export async function listSnapshots(projectId) {
+  return listCheckpoints(projectId);
+}
+
+export async function getSnapshot(checkpointId) {
+  return getCheckpoint(checkpointId);
+}
+
+export async function deleteSnapshot(checkpointId) {
+  return deleteCheckpoint(checkpointId);
+}
+
+export async function restoreSnapshot(checkpointId) {
+  return restoreCheckpoint(checkpointId);
+}
+
+export async function pruneSnapshots(projectId, keepMax = MAX_ROLLING_CHECKPOINTS) {
+  return pruneRollingCheckpoints(projectId, keepMax);
 }
