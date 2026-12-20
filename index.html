@@ -25,10 +25,8 @@
     (function () {
       'use strict';
 
-      /* Глобальное пространство имён приложения (переиспользуется модулями шагов 3–5) */
       var NS = (window.MindForge = window.MindForge || {});
 
-      /* ---------- 1. Критические стили оверлеев (работают даже без styles.css) ---------- */
       var CRITICAL_CSS_ID = 'mf-critical-overlay-css';
       if (!document.getElementById(CRITICAL_CSS_ID)) {
         var styleEl = document.createElement('style');
@@ -50,7 +48,6 @@
         document.head.appendChild(styleEl);
       }
 
-      /* ---------- 2. Хосты для тостов и диагностических баннеров ---------- */
       function getRootHost() {
         return document.body || document.documentElement;
       }
@@ -81,7 +78,6 @@
         return s.length > max ? s.substring(0, max - 1) + '…' : s;
       }
 
-      /* ---------- 3. Мягкие исчезающие тосты уведомлений ---------- */
       var MAX_TOASTS = 4;
 
       NS.showToast = function (message, type, timeout) {
@@ -98,7 +94,6 @@
         toast.textContent = String(message == null ? '' : message);
         host.appendChild(toast);
 
-        /* Принудительный reflow для срабатывания CSS-transition */
         void toast.offsetWidth;
         toast.classList.add('toast-visible');
 
@@ -112,7 +107,6 @@
         return toast;
       };
 
-      /* ---------- 4. Красный диагностический баннер (критические сбои) ---------- */
       var MAX_BANNERS = 3;
       var recentBanners = {};
 
@@ -122,7 +116,6 @@
         var key = String(title) + '::' + String(detail || '');
         var recent = recentBanners[key];
 
-        /* Дедупликация: одинаковый сбой в течение 5 секунд — счётчик вместо нового баннера */
         if (recent && recent.el && recent.el.parentNode && now - recent.time < 5000) {
           recent.count += 1;
           var counter = recent.el.querySelector('.banner-count');
@@ -181,7 +174,6 @@
         recentBanners = {};
       };
 
-      /* ---------- 5. Перехват window.onerror и unhandledrejection ---------- */
       function describeError(message, source, lineno, colno, error) {
         var detail = '';
         if (error && error.stack) {
@@ -197,7 +189,6 @@
       window.addEventListener('error', function (event) {
         if (!event) return;
 
-        /* Ошибки загрузки ресурсов (script/link/img) приходят без message через capture-фазу */
         var target = event.target;
         if (target && target !== window && target !== document && !event.message) {
           var src = target.src || target.href || (target.tagName ? '<' + target.tagName + '>' : 'ресурс');
@@ -221,6 +212,39 @@
   </script>
 
   <link rel="stylesheet" href="styles.css" />
+
+  <!-- Дополнительные стили для новых элементов (плашка сборки, iframe превью) -->
+  <style id="mf-extra-styles">
+    .build-plate {
+      position: fixed;
+      left: 8px;
+      right: 8px;
+      top: calc(env(safe-area-inset-top, 0px) + 56px);
+      z-index: 500;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      background: #3A1418;
+      border: 1px solid #7E2B33;
+      border-radius: 12px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    }
+
+    .build-plate-text {
+      flex: 1 1 auto;
+      font-size: 13px;
+      color: #FFD3D3;
+    }
+
+    .preview-iframe {
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 0;
+      border: 0;
+      background: #0B0D12;
+    }
+  </style>
 </head>
 
 <body>
@@ -246,6 +270,7 @@
       </div>
 
       <div class="header-actions">
+        <button id="btn-run-preview" class="icon-btn" aria-label="Локальный предпросмотр проекта" title="▶ Запустить здесь (Превью)">▶</button>
         <button id="btn-memory-drawer" class="icon-btn" aria-label="Память проекта" title="🧠 Память проекта: ARCHITECTURE.md / DEVLOG.md / .ai-rules.md">🧠</button>
         <button id="btn-export-codex" class="icon-btn" aria-label="Экспорт книги проекта" title="📚 Экспорт «Книги проекта / Мастер-архива» (PROJECT_CODEX.md)">📚</button>
         <button id="btn-open-mind-constructor" class="icon-btn" aria-label="Конструктор Умов и настроек" title="🎛 Конструктор Умов и настроек">🎛</button>
@@ -275,7 +300,6 @@
           <button id="btn-compress-chat" class="btn btn-ghost" title="Сжать историю чата в выжимку" aria-label="Сжать чат">🧹 Сжать</button>
         </div>
 
-        <!-- Всплывающее меню режима нового чата -->
         <div id="new-chat-menu" class="popover-menu" hidden>
           <button id="btn-new-chat-clean" class="popover-item" type="button">🧾 Начать с чистого листа</button>
           <button id="btn-new-chat-carry" class="popover-item" type="button">🧠 С переносом выжимки текущего чата</button>
@@ -318,7 +342,7 @@
             </p>
             <button id="btn-start-guide" class="btn btn-primary" type="button">🚀 Запустить Мастер-путеводитель</button>
           </div>
-          <!-- Сообщения добавляются JS-модулями на шагах 3–5 -->
+          <!-- Сообщения добавляются JS-модулями -->
         </main>
 
         <div id="jump-controls" class="jump-controls" aria-label="Быстрая навигация по ленте">
@@ -382,7 +406,7 @@
         <!-- Ряд кнопок СТРОКО ПОД полем ввода -->
         <div id="input-actions" class="input-actions">
           <button id="btn-attach-files" class="btn btn-ghost" type="button">＋ Файлы</button>
-          <div id="expense-counter" class="expense-counter" title="Расходы: текущая комната · общий итог по проекту">
+          <div id="expense-counter" class="expense-counter" title="Расходы: текущая комната · общий итог по проекту (нажмите — журнал чеков)">
             <span id="expense-room" class="expense-room">0.00 ₽</span>
             <span class="expense-sep" aria-hidden="true">·</span>
             <span id="expense-total" class="expense-total">0.00 ₽</span>
@@ -395,10 +419,10 @@
       </section>
     </section>
 
-    <!-- ======================= Прочие виды (наполняются на шагах 3–5) ======================= -->
-    <section id="view-files" class="view" hidden aria-label="Экран файлов"><!-- Дерево файлов, создание, массовое удаление, сброс проекта --></section>
-    <section id="view-minds" class="view" hidden aria-label="Экран Умов и Ключей"><!-- Конструктор Умов, шаблоны площадок, Пульт параметров --></section>
-    <section id="view-projects" class="view" hidden aria-label="Экран проектов"><!-- Список проектов, Паспорт проекта, Мастер-архив --></section>
+    <!-- ======================= Прочие виды ======================= -->
+    <section id="view-files" class="view" hidden aria-label="Экран файлов"></section>
+    <section id="view-minds" class="view" hidden aria-label="Экран Умов и Ключей"></section>
+    <section id="view-projects" class="view" hidden aria-label="Экран проектов"></section>
 
     <!-- ======================= Нижняя панель навигации ======================= -->
     <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="Основная навигация">
@@ -417,9 +441,14 @@
     </nav>
   </div>
 
-  <!-- ======================================================================
-       ПОЛНОЭКРАННЫЕ МОДАЛЬНЫЕ ОКНА
-       ====================================================================== -->
+  <!-- ======================= Плашка «Сборка упала» ======================= -->
+  <div id="build-failure-plate" class="build-plate" hidden role="alert">
+    <span class="build-plate-text">❌ Сборка упала — разобрать у Доктора</span>
+    <button id="btn-build-to-doctor" class="btn btn-danger btn-mini" type="button">🩺 Разобрать</button>
+    <button id="btn-build-plate-close" class="icon-btn" type="button" aria-label="Скрыть плашку">✕</button>
+  </div>
+
+  <!-- ======================= МОДАЛЬНЫЕ ОКНА ======================= -->
 
   <!-- Выдвижное меню (Drawer) -->
   <div id="modal-drawer" class="modal-overlay drawer-overlay" hidden role="dialog" aria-modal="true" aria-label="Боковое меню">
@@ -453,7 +482,7 @@
         <button id="btn-guide-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
       <div id="guide-body" class="modal-body v-form">
-        <!-- Наполняется модулем Мастера-путеводителя на следующем шаге -->
+        <!-- Наполняется модулем onboarding.js -->
       </div>
     </div>
   </div>
@@ -466,7 +495,7 @@
         <button id="btn-mind-constructor-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
       <div id="mind-constructor-content" class="modal-body v-form">
-        <!-- Наполняется модулем «Умы и Ключи» на следующем шаге -->
+        <!-- Наполняется модулем settings-ui.js -->
       </div>
     </div>
   </div>
@@ -476,6 +505,7 @@
     <div class="modal">
       <header class="modal-header">
         <h2 id="memory-modal-title" class="modal-title">🧠 Память проекта</h2>
+        <button id="btn-rebuild-map" class="btn btn-ghost btn-mini" type="button" title="Пересобрать живую карту зависимостей">🔄 Карта</button>
         <button id="btn-memory-refresh" class="btn btn-ghost btn-mini" type="button">Обновить</button>
         <button id="btn-memory-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
       </header>
@@ -504,6 +534,33 @@
       </div>
       <div id="codex-content" class="modal-body doc-content">
         <!-- Содержимое PROJECT_CODEX.md -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Локальный предпросмотр проекта (iframe) -->
+  <div id="modal-preview" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Локальный предпросмотр проекта">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 class="modal-title">▶ Локальный предпросмотр</h2>
+        <button id="btn-preview-reload" class="btn btn-ghost btn-mini" type="button" title="Перезапустить превью">🔄</button>
+        <button id="btn-preview-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="modal-body modal-body-flush">
+        <iframe id="preview-iframe" class="preview-iframe" title="Предпросмотр проекта"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <!-- Восстановление после аварии (горячий слот) -->
+  <div id="modal-crash-recovery" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-label="Восстановление после сбоя">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 class="modal-title">♻️ Восстановление после сбоя</h2>
+        <button id="btn-crash-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div id="crash-recovery-body" class="modal-body v-form">
+        <!-- Заполняется контроллером app.js при обнаружении горячего слота -->
       </div>
     </div>
   </div>
