@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="theme-color" content="#0B0D12" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta
+    name="description"
+    content="MindForge — автономная мобильная студия разработки на смартфоне: HTML5, CSS3, Vanilla JS ES6+, Capacitor v6."
+  />
+  <title>MindForge — мобильная студия разработки</title>
+
+  <!-- ======================================================================
+       Глобальный перехватчик ошибок — САМЫЙ ПЕРВЫЙ скрипт (строго до type="module").
+       Показывает закрываемый красный диагностический баннер вверху экрана
+       при window.onerror / unhandledrejection и держит скрытый контейнер
+       мягких исчезающих тостов уведомлений внизу.
+       ====================================================================== -->
+  <script>
+    (function () {
+      'use strict';
+
+      /* Глобальное пространство имён приложения (переиспользуется модулями шагов 3–5) */
+      var NS = (window.MindForge = window.MindForge || {});
+
+      /* ---------- 1. Критические стили оверлеев (работают даже без styles.css) ---------- */
+      var CRITICAL_CSS_ID = 'mf-critical-overlay-css';
+      if (!document.getElementById(CRITICAL_CSS_ID)) {
+        var styleEl = document.createElement('style');
+        styleEl.id = CRITICAL_CSS_ID;
+        styleEl.textContent = [
+          '#global-error-banner{position:fixed;top:0;left:0;right:0;z-index:2147483647;display:flex;flex-direction:column;gap:6px;padding:calc(env(safe-area-inset-top,0px) + 6px) 8px 0;pointer-events:none;}',
+          '.error-banner-item{pointer-events:auto;position:relative;max-width:720px;width:100%;margin:0 auto;background:#7F1D1D;color:#FFFFFF;border:1px solid #F87171;border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.55);padding:10px 44px 10px 12px;font:13px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;}',
+          '.banner-close{position:absolute;top:6px;right:6px;width:32px;height:32px;border:0;border-radius:8px;background:rgba(255,255,255,.15);color:#FFFFFF;font-size:16px;line-height:1;cursor:pointer;}',
+          '.banner-title{font-weight:700;word-break:break-word;}',
+          '.banner-count{margin-left:6px;font-weight:400;opacity:.85;}',
+          '.banner-detail{margin-top:4px;white-space:pre-wrap;word-break:break-word;max-height:150px;overflow:auto;opacity:.92;font-family:ui-monospace,Consolas,monospace;font-size:11.5px;}',
+          '#toast-container{position:fixed;left:0;right:0;bottom:calc(env(safe-area-inset-bottom,0px) + 84px);z-index:2147483646;display:flex;flex-direction:column;align-items:center;gap:6px;padding:0 12px;pointer-events:none;}',
+          '.toast{pointer-events:auto;max-width:92%;background:#1C2130;color:#E9ECF4;border:1px solid #2E3648;border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,.5);padding:10px 14px;font:13px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;opacity:0;transform:translateY(10px);transition:opacity .25s ease,transform .25s ease;}',
+          '.toast.toast-visible{opacity:1;transform:translateY(0);}',
+          '.toast.toast-success{background:#0F2A1C;border-color:#1F5A3A;}',
+          '.toast.toast-warning{background:#33230B;border-color:#6B4A12;}',
+          '.toast.toast-error{background:#3A1418;border-color:#7E2B33;}'
+        ].join('\n');
+        document.head.appendChild(styleEl);
+      }
+
+      /* ---------- 2. Хосты для тостов и диагностических баннеров ---------- */
+      function getRootHost() {
+        return document.body || document.documentElement;
+      }
+
+      function getToastHost() {
+        var host = document.getElementById('toast-container');
+        if (!host) {
+          host = document.createElement('div');
+          host.id = 'toast-container';
+          host.setAttribute('aria-live', 'polite');
+          getRootHost().appendChild(host);
+        }
+        return host;
+      }
+
+      function getBannerHost() {
+        var host = document.getElementById('global-error-banner');
+        if (!host) {
+          host = document.createElement('div');
+          host.id = 'global-error-banner';
+          getRootHost().appendChild(host);
+        }
+        return host;
+      }
+
+      function truncate(text, max) {
+        var s = String(text == null ? '' : text);
+        return s.length > max ? s.substring(0, max - 1) + '…' : s;
+      }
+
+      /* ---------- 3. Мягкие исчезающие тосты уведомлений ---------- */
+      var MAX_TOASTS = 4;
+
+      NS.showToast = function (message, type, timeout) {
+        type = type || 'info';
+        var ttl = typeof timeout === 'number' && timeout > 0 ? timeout : 3200;
+
+        var host = getToastHost();
+        while (host.children.length >= MAX_TOASTS) {
+          host.removeChild(host.firstChild);
+        }
+
+        var toast = document.createElement('div');
+        toast.className = 'toast toast-' + type;
+        toast.textContent = String(message == null ? '' : message);
+        host.appendChild(toast);
+
+        /* Принудительный reflow для срабатывания CSS-transition */
+        void toast.offsetWidth;
+        toast.classList.add('toast-visible');
+
+        window.setTimeout(function () {
+          toast.classList.remove('toast-visible');
+          window.setTimeout(function () {
+            if (toast.parentNode) toast.parentNode.removeChild(toast);
+          }, 300);
+        }, Math.max(1200, ttl));
+
+        return toast;
+      };
+
+      /* ---------- 4. Красный диагностический баннер (критические сбои) ---------- */
+      var MAX_BANNERS = 3;
+      var recentBanners = {};
+
+      NS.reportFatal = function (title, detail) {
+        var host = getBannerHost();
+        var now = Date.now();
+        var key = String(title) + '::' + String(detail || '');
+        var recent = recentBanners[key];
+
+        /* Дедупликация: одинаковый сбой в течение 5 секунд — счётчик вместо нового баннера */
+        if (recent && recent.el && recent.el.parentNode && now - recent.time < 5000) {
+          recent.count += 1;
+          var counter = recent.el.querySelector('.banner-count');
+          if (counter) counter.textContent = '(×' + recent.count + ')';
+          return;
+        }
+
+        var item = document.createElement('div');
+        item.className = 'error-banner-item';
+
+        var closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'banner-close';
+        closeBtn.setAttribute('aria-label', 'Закрыть диагностику');
+        closeBtn.textContent = '×';
+        closeBtn.addEventListener('click', function () {
+          if (item.parentNode) item.parentNode.removeChild(item);
+        });
+
+        var body = document.createElement('div');
+        body.className = 'banner-body';
+
+        var titleEl = document.createElement('div');
+        titleEl.className = 'banner-title';
+        titleEl.textContent = '⚠ ' + truncate(title || 'Неизвестная ошибка', 180);
+
+        var countEl = document.createElement('span');
+        countEl.className = 'banner-count';
+        titleEl.appendChild(countEl);
+
+        body.appendChild(titleEl);
+
+        if (detail) {
+          var detailEl = document.createElement('div');
+          detailEl.className = 'banner-detail';
+          detailEl.textContent = truncate(detail, 1200);
+          body.appendChild(detailEl);
+        }
+
+        item.appendChild(closeBtn);
+        item.appendChild(body);
+        host.appendChild(item);
+
+        while (host.children.length > MAX_BANNERS) {
+          host.removeChild(host.firstChild);
+        }
+
+        recentBanners[key] = { el: item, count: 1, time: now };
+      };
+
+      NS.clearFatalBanners = function () {
+        var host = document.getElementById('global-error-banner');
+        if (host) {
+          while (host.firstChild) host.removeChild(host.firstChild);
+        }
+        recentBanners = {};
+      };
+
+      /* ---------- 5. Перехват window.onerror и unhandledrejection ---------- */
+      function describeError(message, source, lineno, colno, error) {
+        var detail = '';
+        if (error && error.stack) {
+          detail = String(error.stack);
+        } else if (source) {
+          detail = 'Источник: ' + source + (lineno ? ':' + lineno + ':' + colno : '');
+        } else if (message) {
+          detail = String(message);
+        }
+        return detail;
+      }
+
+      window.addEventListener('error', function (event) {
+        if (!event) return;
+
+        /* Ошибки загрузки ресурсов (script/link/img) приходят без message через capture-фазу */
+        var target = event.target;
+        if (target && target !== window && target !== document && !event.message) {
+          var src = target.src || target.href || (target.tagName ? '<' + target.tagName + '>' : 'ресурс');
+          NS.showToast('Не удалось загрузить: ' + truncate(src, 120), 'error', 5000);
+          return;
+        }
+
+        var message = event.message || 'Неизвестная ошибка';
+        var detail = describeError(message, event.filename, event.lineno, event.colno, event.error);
+        NS.reportFatal('Ошибка JavaScript: ' + truncate(message, 180), detail);
+      }, true);
+
+      window.addEventListener('unhandledrejection', function (event) {
+        if (!event) return;
+        var reason = event.reason;
+        var message = reason && reason.message ? String(reason.message) : String(reason);
+        var stack = reason && reason.stack ? String(reason.stack) : '';
+        NS.reportFatal('Сбой Promise: ' + truncate(message || 'неизвестный', 180), stack);
+      });
+    })();
+  </script>
+
+  <link rel="stylesheet" href="styles.css" />
+</head>
+
+<body>
+  <noscript>
+    <div style="padding: 24px; color: #ff9c9c; font-family: system-ui, sans-serif; text-align: center;">
+      Для работы MindForge включите JavaScript в настройках устройства.
+    </div>
+  </noscript>
+
+  <!-- ======================================================================
+       КАРКАС ПРИЛОЖЕНИЯ: строгий вертикальный Flex — шапка, активный вид,
+       нижняя навигация. Лента сообщений никогда не перекрывается панелями.
+       ====================================================================== -->
+  <div id="app-shell" class="app-shell">
+
+    <!-- ======================= Глобальная шапка ======================= -->
+    <header id="app-header" class="app-header">
+      <button id="btn-drawer-open" class="icon-btn" aria-label="Открыть боковое меню" title="Меню">☰</button>
+
+      <div id="header-project-info" class="header-project-info">
+        <span id="project-name" class="project-name">Проект не выбран</span>
+        <span id="project-platform-badge" class="platform-badge" data-platform="none">—</span>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-memory-drawer" class="icon-btn" aria-label="Память проекта" title="🧠 Память проекта: ARCHITECTURE.md / DEVLOG.md / .ai-rules.md">🧠</button>
+        <button id="btn-export-codex" class="icon-btn" aria-label="Экспорт книги проекта" title="📚 Экспорт «Книги проекта / Мастер-архива» (PROJECT_CODEX.md)">📚</button>
+        <button id="btn-open-mind-constructor" class="icon-btn" aria-label="Конструктор Умов и настроек" title="🎛 Конструктор Умов и настроек">🎛</button>
+        <button id="btn-github-pages" class="icon-btn" aria-label="GitHub Pages" title="🌐 Живая ссылка GitHub Pages">🌐</button>
+      </div>
+    </header>
+
+    <!-- ======================= ВИД: ЧАТ ======================= -->
+    <section id="view-chat" class="view view-chat" aria-label="Экран чата">
+
+      <!-- Панель управления активным чатом -->
+      <section id="chat-control-panel" class="chat-control-panel" aria-label="Управление чатом">
+        <div id="room-tabs" class="room-tabs" role="tablist" aria-label="Изолированные комнаты">
+          <button id="room-tab-theorist" class="room-tab active" data-room="theorist" role="tab" aria-selected="true" title="Теоретик — идеи и технические задания">💡 Теоретик</button>
+          <button id="room-tab-technician" class="room-tab" data-room="technician" role="tab" aria-selected="false" title="Техник — код и коммиты">🛠 Техник</button>
+          <button id="room-tab-doctor" class="room-tab" data-room="doctor" role="tab" aria-selected="false" title="Доктор — диагностика и лечение ошибок">🩺 Доктор</button>
+          <button id="room-tab-direct" class="room-tab" data-room="direct" role="tab" aria-selected="false" title="Прямой — свободный чат">💬 Прямой</button>
+        </div>
+
+        <div class="chat-controls-row">
+          <label for="history-branch-select" class="visually-hidden">Ветка истории чата</label>
+          <select id="history-branch-select" class="branch-select" aria-label="Ветка истории">
+            <option value="main">main — основная ветка</option>
+          </select>
+
+          <button id="btn-new-chat" class="btn btn-secondary">＋ Новый чат</button>
+          <button id="btn-compress-chat" class="btn btn-ghost" title="Сжать историю чата в выжимку" aria-label="Сжать чат">🧹 Сжать</button>
+        </div>
+
+        <!-- Всплывающее меню режима нового чата -->
+        <div id="new-chat-menu" class="popover-menu" hidden>
+          <button id="btn-new-chat-clean" class="popover-item" type="button">🧾 Начать с чистого листа</button>
+          <button id="btn-new-chat-carry" class="popover-item" type="button">🧠 С переносом выжимки текущего чата</button>
+        </div>
+      </section>
+
+      <!-- Компактная панель улик для комнаты «Доктор» -->
+      <section id="doctor-evidence-panel" class="doctor-panel" hidden aria-label="Панель улик Доктора">
+        <div class="doctor-actions">
+          <button id="btn-pull-crash-log" class="btn btn-danger-soft">📥 Вытянуть полный лог падения из GitHub</button>
+          <button id="btn-paste-apk-error" class="btn btn-secondary" aria-expanded="false" aria-controls="apk-error-paste-area">📋 Вставить ошибку с экрана APK</button>
+        </div>
+
+        <div id="apk-error-paste-area" class="paste-area" hidden>
+          <label for="apk-error-text" class="paste-area-label">Текст ошибки с экрана APK:</label>
+          <textarea
+            id="apk-error-text"
+            class="paste-area-input"
+            rows="5"
+            placeholder="Вставьте stack trace или текст ошибки целиком…"
+            spellcheck="false"
+          ></textarea>
+          <div id="apk-error-detected-files" class="detected-files" aria-live="polite"></div>
+          <div class="paste-area-row">
+            <button id="btn-apk-error-analyze" class="btn btn-primary" type="button">🔍 Анализ и лечение</button>
+            <button id="btn-apk-error-cancel" class="btn btn-ghost" type="button">Отмена</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Лента сообщений + плавающие кнопки прыжка -->
+      <div id="feed-wrap" class="feed-wrap">
+        <main id="message-feed" class="message-feed" aria-live="polite" aria-label="Лента сообщений">
+          <div id="welcome-card" class="welcome-card">
+            <div class="welcome-emoji" aria-hidden="true">🔨</div>
+            <h2 class="welcome-title">Добро пожаловать в MindForge</h2>
+            <p class="welcome-text">
+              Автономная студия разработки прямо на вашем смартфоне. Выберите проект
+              в разделе «Проекты» или создайте новый — и начните диалог с Умами студии.
+            </p>
+            <button id="btn-start-guide" class="btn btn-primary" type="button">🚀 Запустить Мастер-путеводитель</button>
+          </div>
+          <!-- Сообщения добавляются JS-модулями на шагах 3–5 -->
+        </main>
+
+        <div id="jump-controls" class="jump-controls" aria-label="Быстрая навигация по ленте">
+          <button id="btn-jump-top" class="jump-btn" type="button" aria-label="Прыжок в начало чата">↑</button>
+          <button id="btn-jump-bottom" class="jump-btn" type="button" aria-label="Прыжок в конец чата">↓</button>
+        </div>
+      </div>
+
+      <!-- ======================= Нижняя зона ввода ======================= -->
+      <section id="input-zone" class="input-zone" aria-label="Зона ввода">
+
+        <!-- Плашка живого статуса выполнения -->
+        <div id="live-status-bar" class="live-status-bar" hidden aria-live="polite">
+          <span id="status-indicator" class="status-dot" aria-hidden="true"></span>
+          <span id="status-text" class="status-text">Готов к работе</span>
+          <span id="status-timer" class="status-timer">0:00</span>
+          <span id="sse-indicator" class="sse-indicator" hidden>SSE · приём</span>
+          <button id="btn-resume-stream" class="btn btn-warning" type="button" hidden>⚡ Дописать с места обрыва</button>
+        </div>
+
+        <!-- Полоса тарифов -->
+        <div id="tariff-strip" class="tariff-strip" role="group" aria-label="Выбор тарифа модели">
+          <button id="tariff-economy" class="tariff-btn active" data-tariff="economy" type="button" title="Эконом — быстрые и дешёвые модели">Эконом</button>
+          <button id="tariff-expert" class="tariff-btn" data-tariff="expert" type="button" title="Знаток — баланс цены и качества">Знаток</button>
+          <button id="tariff-profi" class="tariff-btn" data-tariff="profi" type="button" title="Профи — сильные модели для кода">Профи</button>
+          <button id="tariff-master" class="tariff-btn" data-tariff="master" type="button" title="Мастер — максимум интеллекта">Мастер</button>
+        </div>
+
+        <!-- Pre-flight: прогноз стоимости + датчик перегруза контекста -->
+        <div id="preflight-row" class="preflight-row">
+          <span id="preflight-cost" class="preflight-cost" title="Pre-flight прогноз стоимости запроса">≈ — ₽</span>
+          <div id="context-sensor" class="context-sensor" title="Заполненность контекста комнаты">
+            <span class="context-sensor-label">Контекст</span>
+            <div class="context-sensor-track" aria-hidden="true">
+              <div id="context-sensor-fill" class="context-sensor-fill"></div>
+            </div>
+            <span id="context-sensor-value" class="context-sensor-value">0%</span>
+          </div>
+          <button id="btn-trim-context" class="btn btn-warning btn-mini" type="button" hidden>✂️ Сбросить хвост</button>
+        </div>
+
+        <!-- Корзина контекста: прикреплённые вручную файлы -->
+        <div id="context-basket" class="context-basket" hidden>
+          <span class="basket-label">🧺 Корзина контекста:</span>
+          <div id="context-basket-chips" class="basket-chips" aria-label="Прикреплённые файлы"></div>
+        </div>
+
+        <!-- Поле ввода (100% ширины) -->
+        <div id="prompt-input-container" class="prompt-input-container">
+          <textarea
+            id="prompt-input"
+            class="prompt-input"
+            rows="1"
+            enterkeyhint="send"
+            placeholder="Поставьте задачу Умам студии…"
+            aria-label="Текст запроса"
+          ></textarea>
+          <button id="btn-expand-editor" class="icon-btn btn-expand" type="button" title="Развернуть полноэкранный редактор" aria-label="Развернуть редактор">⛶</button>
+        </div>
+
+        <!-- Ряд кнопок СТРОКО ПОД полем ввода -->
+        <div id="input-actions" class="input-actions">
+          <button id="btn-attach-files" class="btn btn-ghost" type="button">＋ Файлы</button>
+          <div id="expense-counter" class="expense-counter" title="Расходы: текущая комната · общий итог по проекту">
+            <span id="expense-room" class="expense-room">0.00 ₽</span>
+            <span class="expense-sep" aria-hidden="true">·</span>
+            <span id="expense-total" class="expense-total">0.00 ₽</span>
+          </div>
+          <button id="btn-send" class="btn btn-primary btn-send" type="button">Отправить ➤</button>
+          <button id="btn-stop" class="btn btn-danger" type="button" hidden>■ Стоп</button>
+        </div>
+
+        <input type="file" id="file-input" multiple hidden />
+      </section>
+    </section>
+
+    <!-- ======================= Прочие виды (наполняются на шагах 3–5) ======================= -->
+    <section id="view-files" class="view" hidden aria-label="Экран файлов"><!-- Дерево файлов, создание, массовое удаление, сброс проекта --></section>
+    <section id="view-minds" class="view" hidden aria-label="Экран Умов и Ключей"><!-- Конструктор Умов, шаблоны площадок, Пульт параметров --></section>
+    <section id="view-projects" class="view" hidden aria-label="Экран проектов"><!-- Список проектов, Паспорт проекта, Мастер-архив --></section>
+
+    <!-- ======================= Нижняя панель навигации ======================= -->
+    <nav id="bottom-nav" class="bottom-nav" role="tablist" aria-label="Основная навигация">
+      <button id="nav-tab-chat" class="nav-tab active" data-view="chat" role="tab" aria-selected="true" type="button">
+        <span class="nav-icon" aria-hidden="true">💬</span><span class="nav-label">Чат</span>
+      </button>
+      <button id="nav-tab-files" class="nav-tab" data-view="files" role="tab" aria-selected="false" type="button">
+        <span class="nav-icon" aria-hidden="true">📁</span><span class="nav-label">Файлы</span>
+      </button>
+      <button id="nav-tab-minds" class="nav-tab" data-view="minds" role="tab" aria-selected="false" type="button">
+        <span class="nav-icon" aria-hidden="true">🧠</span><span class="nav-label">Умы и Ключи</span>
+      </button>
+      <button id="nav-tab-projects" class="nav-tab" data-view="projects" role="tab" aria-selected="false" type="button">
+        <span class="nav-icon" aria-hidden="true">🗂️</span><span class="nav-label">Проекты</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- ======================================================================
+       ПОЛНОЭКРАННЫЕ МОДАЛЬНЫЕ ОКНА
+       ====================================================================== -->
+
+  <!-- Выдвижное меню (Drawer) -->
+  <div id="modal-drawer" class="modal-overlay drawer-overlay" hidden role="dialog" aria-modal="true" aria-label="Боковое меню">
+    <aside class="drawer">
+      <header class="drawer-header">
+        <span class="drawer-title">MindForge</span>
+        <button id="btn-drawer-close" class="icon-btn" type="button" aria-label="Закрыть меню">✕</button>
+      </header>
+      <nav class="drawer-menu" aria-label="Разделы меню">
+        <button id="drawer-item-guide" class="drawer-item" type="button">🚀 Мастер-путеводитель</button>
+        <button id="drawer-item-projects" class="drawer-item" type="button">🗂 Проекты</button>
+        <button id="drawer-item-minds" class="drawer-item" type="button">🧠 Умы и Ключи</button>
+        <button id="drawer-item-files" class="drawer-item" type="button">📁 Файлы</button>
+        <button id="drawer-item-memory" class="drawer-item" type="button">🧠 Память проекта</button>
+        <button id="drawer-item-codex" class="drawer-item" type="button">📚 Книга проекта</button>
+        <button id="drawer-item-pages" class="drawer-item" type="button">🌐 GitHub Pages</button>
+        <button id="drawer-item-settings" class="drawer-item" type="button">⚙️ Настройки</button>
+        <button id="drawer-item-about" class="drawer-item" type="button">ℹ️ О MindForge</button>
+      </nav>
+      <footer class="drawer-footer">
+        <span id="drawer-version" class="drawer-version">v1.0.0</span>
+      </footer>
+    </aside>
+  </div>
+
+  <!-- Мастер-путеводитель -->
+  <div id="modal-guide" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 id="guide-modal-title" class="modal-title">🚀 Мастер-путеводитель</h2>
+        <button id="btn-guide-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div id="guide-body" class="modal-body v-form">
+        <!-- Наполняется модулем Мастера-путеводителя на следующем шаге -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Конструктор Умов и настроек -->
+  <div id="modal-mind-constructor" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="mind-constructor-modal-title">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 id="mind-constructor-modal-title" class="modal-title">🎛 Конструктор Умов и настроек</h2>
+        <button id="btn-mind-constructor-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div id="mind-constructor-content" class="modal-body v-form">
+        <!-- Наполняется модулем «Умы и Ключи» на следующем шаге -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Шторка памяти проекта (ARCHITECTURE.md / DEVLOG.md / .ai-rules.md) -->
+  <div id="modal-memory-drawer" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="memory-modal-title">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 id="memory-modal-title" class="modal-title">🧠 Память проекта</h2>
+        <button id="btn-memory-refresh" class="btn btn-ghost btn-mini" type="button">Обновить</button>
+        <button id="btn-memory-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div id="memory-doc-tabs" class="doc-tabs" role="tablist" aria-label="Документы памяти">
+        <button class="doc-tab active" data-doc="ARCHITECTURE.md" role="tab" type="button">ARCHITECTURE.md</button>
+        <button class="doc-tab" data-doc="DEVLOG.md" role="tab" type="button">DEVLOG.md</button>
+        <button class="doc-tab" data-doc=".ai-rules.md" role="tab" type="button">.ai-rules.md</button>
+      </div>
+      <div id="memory-doc-content" class="modal-body doc-content">
+        <!-- Содержимое выбранного документа памяти -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Книга проекта / Мастер-архив (PROJECT_CODEX.md) -->
+  <div id="modal-codex" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="codex-modal-title">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 id="codex-modal-title" class="modal-title">📚 Книга проекта — Мастер-архив</h2>
+        <button id="btn-codex-export" class="btn btn-ghost btn-mini" type="button">Экспорт</button>
+        <button id="btn-codex-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="modal-toolbar">
+        <button id="btn-codex-generate" class="btn btn-primary" type="button">⚙️ Собрать / обновить кодекс</button>
+        <span id="codex-status" class="toolbar-status">PROJECT_CODEX.md</span>
+      </div>
+      <div id="codex-content" class="modal-body doc-content">
+        <!-- Содержимое PROJECT_CODEX.md -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Полноэкранный редактор текста -->
+  <div id="modal-editor" class="modal-overlay" hidden role="dialog" aria-modal="true" aria-labelledby="editor-modal-title">
+    <div class="modal">
+      <header class="modal-header">
+        <h2 id="editor-modal-title" class="modal-title">Редактор</h2>
+        <button id="btn-editor-apply" class="btn btn-primary btn-mini" type="button">✓ Готово</button>
+        <button id="btn-editor-close" class="icon-btn modal-close" type="button" aria-label="Закрыть">✕</button>
+      </header>
+      <div class="modal-body modal-body-flush">
+        <textarea
+          id="editor-fullscreen-textarea"
+          class="editor-fullscreen"
+          spellcheck="false"
+          aria-label="Полноэкранный текстовый редактор"
+        ></textarea>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================= ЕДИНСТВЕННАЯ ТОЧКА ВХОДА ======================= -->
+  <script type="module" src="app.js"></script>
+</body>
+</html>
