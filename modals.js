@@ -1,20 +1,6 @@
 /* =========================================================================
    modals.js — менеджер файлов, шторка «Память 🧠», корзина «+ Файлы»,
-   «Книга проекта», локальный предпросмотр и журнал чеков
-   -------------------------------------------------------------------------
-   • Вкладка «Файлы»: Sync, дерево с кнопкой «✂️ Разделить модуль» рядом
-     с тяжёлыми файлами (>450 строк или >4 000 токенов), чтение/редактирование
-     с pre-commit проверкой связей, «＋ Новый файл», массовое удаление одним
-     коммитом, кольцо рабочих точек (10) с ⭐ «золотыми вехами» (до 3)
-     и «Сбросить проект до нуля» (GitHub + purgeProjectData).
-   • Пустой репозиторий (404/409) — аккуратная плашка «Инициализировать память».
-   • «+ Файлы»: выбор файлов репозитория чекбоксами с весом в токенах и рублях.
-   • Шторка «Память 🧠»: просмотр/правка .md памяти + «🔄 Пересобрать карту».
-   • Локальный предпросмотр: сборщик виртуального превью превращает .js/.css
-     в Blob URL, подменяет import/script src/link href, открывает fullscreen
-     iframe с перехватчиком ошибок и кнопкой «🩺 Передать ошибку Доктору».
-   • «Книга проекта»: генерация, экспорт, коммит и восстановление из файла.
-   • Журнал чеков: последние 25 запросов проекта компактной таблицей.
+   «Книга проекта», X-Ray превью, Журнал чеков и менеджер библиотек
    ========================================================================= */
 
 import {
@@ -36,8 +22,17 @@ import {
   clearReceipts
 } from './db.js';
 
-import { copyToClipboard } from './net.js';
-import { validateFilesSyntax, isHeavyFile, buildSplitModuleTask } from './parser.js';
+import { copyToClipboard, exportFileReliably } from './net.js';
+
+import {
+  validateFilesSyntax,
+  validateImportsAndLinks,
+  scanFilesForSecrets,
+  isHeavyFile,
+  buildSplitModuleTask,
+  parseProjectCodex
+} from './parser.js';
+
 import {
   estimateFileWeight,
   resolveTariff,
@@ -45,10 +40,12 @@ import {
   formatCost,
   getProjectReceipts
 } from './economy.js';
+
 import {
   createGitHubClient,
   MEMORY_FILE_NAMES,
   CLEAN_PROJECT_FILES,
+  LIBRARY_DIR,
   GitHubError
 } from './github.js';
 
@@ -120,17 +117,15 @@ function field(labelText, control, hint) {
   return wrapper;
 }
 
+const INLINE_INPUT_STYLE =
+  'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);';
+
 /** Динамическое полноэкранное модальное окно (если нет в index.html). */
 function ensureModal(id, title) {
   let modal = document.getElementById(id);
   if (modal) return modal;
 
-  modal = h('div', {
-    id,
-    class: 'modal-overlay',
-    role: 'dialog',
-    'aria-modal': 'true'
-  });
+  modal = h('div', { id, class: 'modal-overlay', role: 'dialog', 'aria-modal': 'true' });
   const inner = h('div', { class: 'modal' });
   const header = h('header', { class: 'modal-header' });
   header.appendChild(h('h2', { class: 'modal-title', text: title }));
@@ -140,7 +135,9 @@ function ensureModal(id, title) {
     'aria-label': 'Закрыть',
     text: '✕'
   });
-  closeBtn.addEventListener('click', () => { modal.hidden = true; });
+  closeBtn.addEventListener('click', () => {
+    modal.hidden = true;
+  });
   header.appendChild(closeBtn);
   const body = h('div', { class: 'modal-body v-form' });
   inner.appendChild(header);
@@ -177,11 +174,12 @@ async function getActiveContext() {
     return { project, profile, client: null, reason: 'no-token' };
   }
 
+  const chatState = getChatState();
   const client = createGitHubClient({
     token: profile.githubToken,
     owner: project.owner,
     repo: project.repo,
-    branch: project.branch || 'main'
+    branch: (chatState && chatState.currentBranch) || project.branch || 'main'
   });
 
   return { project, profile, client, reason: null };
@@ -205,7 +203,6 @@ function showContextNotice(container, ctx, extraText = '') {
   );
 }
 
-/** Проверка: является ли ошибка «пустым репозиторием» (404/409). */
 function isEmptyRepoError(error) {
   if (!error) return false;
   if (error instanceof GitHubError) {
@@ -229,7 +226,9 @@ export function bindDrawerMenu() {
   const drawer = document.getElementById('modal-drawer');
 
   if (openBtn && drawer) {
-    openBtn.addEventListener('click', () => { drawer.hidden = false; });
+    openBtn.addEventListener('click', () => {
+      drawer.hidden = false;
+    });
   }
   if (closeBtn && drawer) {
     closeBtn.addEventListener('click', hideDrawer);
@@ -245,20 +244,47 @@ export function bindDrawerMenu() {
     if (el) el.addEventListener('click', handler);
   };
 
-  on('drawer-item-guide', () => { hideDrawer(); openGuide(); });
-  on('drawer-item-projects', () => { hideDrawer(); switchView('projects'); });
-  on('drawer-item-minds', () => { hideDrawer(); openMindConstructor(); });
-  on('drawer-item-files', () => { hideDrawer(); switchView('files'); });
-  on('drawer-item-memory', () => { hideDrawer(); openMemoryDrawer(); });
-  on('drawer-item-codex', () => { hideDrawer(); openCodexModal(); });
-  on('drawer-item-pages', () => { hideDrawer(); openGitHubPages(); });
-  on('drawer-item-settings', () => { hideDrawer(); openMindConstructor(); });
+  on('drawer-item-guide', () => {
+    hideDrawer();
+    openGuide();
+  });
+  on('drawer-item-projects', () => {
+    hideDrawer();
+    switchView('projects');
+  });
+  on('drawer-item-minds', () => {
+    hideDrawer();
+    openMindConstructor();
+  });
+  on('drawer-item-files', () => {
+    hideDrawer();
+    switchView('files');
+  });
+  on('drawer-item-memory', () => {
+    hideDrawer();
+    openMemoryDrawer();
+  });
+  on('drawer-item-codex', () => {
+    hideDrawer();
+    openCodexModal();
+  });
+  on('drawer-item-receipts', () => {
+    hideDrawer();
+    openReceiptsModal();
+  });
+  on('drawer-item-pages', () => {
+    hideDrawer();
+    openGitHubPages();
+  });
+  on('drawer-item-settings', () => {
+    hideDrawer();
+    openMindConstructor();
+  });
   on('drawer-item-about', () => {
     hideDrawer();
     toast('MindForge v1.0.0 — автономная мобильная студия разработки', 'info', 4000);
   });
 
-  // Кнопки быстрого доступа в закреплённой шапке чата
   const memoryBtn = document.getElementById('btn-memory-drawer');
   if (memoryBtn) memoryBtn.addEventListener('click', openMemoryDrawer);
 
@@ -271,7 +297,6 @@ export function bindDrawerMenu() {
   const pagesBtn = document.getElementById('btn-github-pages');
   if (pagesBtn) pagesBtn.addEventListener('click', openGitHubPages);
 
-  // ▶ Запустить здесь (Превью) — кнопка в шапке проекта
   const previewBtn = document.getElementById('btn-run-preview');
   if (previewBtn) previewBtn.addEventListener('click', openPreviewFromRepo);
 }
@@ -288,7 +313,7 @@ export function openGitHubPages() {
 }
 
 /* =========================================================================
-   3. Сборщик виртуального превью (Blob URL + перехватчик ошибок)
+   3. X-Ray предпросмотр: сборщик виртуального превью
    ========================================================================= */
 
 function mimeForPath(path) {
@@ -298,12 +323,10 @@ function mimeForPath(path) {
   if (ext === 'json' || ext === 'map') return 'application/json';
   if (ext === 'html' || ext === 'htm') return 'text/html';
   if (ext === 'svg') return 'image/svg+xml';
-  if (ext === 'txt' || ext === 'md') return 'text/plain';
   return 'text/plain';
 }
 
-/** Разрешение спецификатора относительно файла (та же логика, что в github.js). */
-function resolveSpecifier(fromPath, spec) {
+function resolveSpecifierLocal(fromPath, spec) {
   const raw = String(spec || '').trim();
   if (!raw) return null;
   if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) return null;
@@ -311,24 +334,15 @@ function resolveSpecifier(fromPath, spec) {
 
   const clean = raw.split('?')[0].split('#')[0];
   if (!clean) return null;
-
-  if (clean.startsWith('/')) {
-    return clean.replace(/^\/+/, '') || null;
-  }
+  if (clean.startsWith('/')) return clean.replace(/^\/+/, '') || null;
   if (!clean.startsWith('.')) return null;
 
-  const dir = fromPath && fromPath.includes('/')
-    ? fromPath.split('/').slice(0, -1)
-    : [];
-
+  const dir = fromPath && fromPath.includes('/') ? fromPath.split('/').slice(0, -1) : [];
   const segments = [...dir];
   for (const part of clean.split('/')) {
     if (part === '.' || part === '') continue;
-    if (part === '..') {
-      segments.pop();
-    } else {
-      segments.push(part);
-    }
+    if (part === '..') segments.pop();
+    else segments.push(part);
   }
   return segments.join('/') || null;
 }
@@ -339,7 +353,7 @@ function rewriteJsImports(content, basePath, blobUrls) {
   out = out.replace(
     /(^|[^\w$.])import\s+([\w*{},\s$]+?\s+from\s+)?["']([^"']+)["']/gm,
     (match, lead, middle, spec) => {
-      const target = resolveSpecifier(basePath, spec);
+      const target = resolveSpecifierLocal(basePath, spec);
       if (target && blobUrls[target]) {
         return `${lead}import ${middle || ''}"${blobUrls[target]}"`;
       }
@@ -348,10 +362,8 @@ function rewriteJsImports(content, basePath, blobUrls) {
   );
 
   out = out.replace(/\bimport\s*\(\s*["']([^"']+)["']\s*\)/g, (match, spec) => {
-    const target = resolveSpecifier(basePath, spec);
-    if (target && blobUrls[target]) {
-      return `import("${blobUrls[target]}")`;
-    }
+    const target = resolveSpecifierLocal(basePath, spec);
+    if (target && blobUrls[target]) return `import("${blobUrls[target]}")`;
     return match;
   });
 
@@ -361,84 +373,78 @@ function rewriteJsImports(content, basePath, blobUrls) {
 function rewriteHtml(html, basePath, blobUrls) {
   let out = String(html ?? '');
 
-  out = out.replace(/<script([^>]*?)\ssrc\s*=\s*(["'])([^"']+)\2/gi, (match, attrs, quote, src) => {
-    const target = resolveSpecifier(basePath, src);
-    if (target && blobUrls[target]) {
-      return `<script${attrs} src="${blobUrls[target]}"`;
+  out = out.replace(
+    /<script([^>]*?)\ssrc\s*=\s*(["'])([^"']+)\2/gi,
+    (match, attrs, quote, src) => {
+      const target = resolveSpecifierLocal(basePath, src);
+      if (target && blobUrls[target]) {
+        return `<script${attrs} src="${blobUrls[target]}"`;
+      }
+      return match;
     }
-    return match;
-  });
+  );
 
-  out = out.replace(/<link([^>]*?)\shref\s*=\s*(["'])([^"']+)\2/gi, (match, attrs, quote, href) => {
-    const target = resolveSpecifier(basePath, href);
-    if (target && blobUrls[target]) {
-      return `<link${attrs} href="${blobUrls[target]}"`;
+  out = out.replace(
+    /<link([^>]*?)\shref\s*=\s*(["'])([^"']+)\2/gi,
+    (match, attrs, quote, href) => {
+      const target = resolveSpecifierLocal(basePath, href);
+      if (target && blobUrls[target]) {
+        return `<link${attrs} href="${blobUrls[target]}"`;
+      }
+      return match;
     }
-    return match;
-  });
+  );
 
-  // Инлайновые <script type="module"> с импортами — тоже переписываем
   out = out.replace(
     /<script([^>]*type\s*=\s*(["'])module\2[^>]*)>([\s\S]*?)<\/script>/gi,
     (match, attrs, quote, code) => {
-      const rewritten = rewriteJsImports(code, basePath, blobUrls);
-      return `<script${attrs}>${rewritten}</script>`;
+      return `<script${attrs}>${rewriteJsImports(code, basePath, blobUrls)}</script>`;
     }
   );
 
   return out;
 }
 
-/** Перехватчик ошибок, вшиваемый в документ превью первым скриптом. */
+/** Перехватчик ошибок + перехват консоли, вшиваемые в документ превью. */
 function buildErrorInterceptorScript() {
   return [
     '<script id="mf-preview-guard">',
     '(function () {',
     "  'use strict';",
     '  var errors = [];',
+    '  function post(type, payload) {',
+    '    try { parent.postMessage(Object.assign({ type: type }, payload), "*"); } catch (e) {}',
+    '  }',
     '  function push(message, stack) {',
     '    errors.push({ message: String(message), stack: String(stack || "") });',
     '    if (errors.length > 10) errors.shift();',
-    '    render();',
-    '  }',
-    '  function render() {',
-    '    if (!document.body) {',
-    "      document.addEventListener('DOMContentLoaded', render, { once: true });",
-    '      return;',
-    '    }',
-    "    var btn = document.getElementById('mf-preview-error-btn');",
-    '    if (!btn) {',
-    "      btn = document.createElement('button');",
-    "      btn.id = 'mf-preview-error-btn';",
-    "      btn.textContent = '🧺 Передать ошибку Доктору';",
-    "      btn.style.cssText = 'position:fixed;bottom:18px;left:50%;transform:translateX(-50%);z-index:2147483000;background:#7F1D1D;color:#fff;border:1px solid #F87171;border-radius:12px;padding:10px 16px;font:14px system-ui,sans-serif;box-shadow:0 8px 28px rgba(0,0,0,.5)';",
-    "      btn.onclick = function () {",
-    '        parent.postMessage(',
-    "          { type: 'mf-preview-error', errors: errors.slice(-3) },",
-    "          '*'",
-    '        );',
-    '      };',
-    '      document.body.appendChild(btn);',
-    '    }',
     '  }',
     "  window.addEventListener('error', function (event) {",
     "    var message = (event.message || 'Неизвестная ошибка') +",
     "      (event.filename ? ' @ ' + event.filename + ':' + event.lineno : '');",
     '    push(message, event.error && event.error.stack);',
+    "    post('mf-preview-error', { errors: errors.slice(-3), consoleError: message });",
     '  }, true);',
     "  window.addEventListener('unhandledrejection', function (event) {",
     '    var reason = event.reason;',
-    '    push(',
-    "      (reason && reason.message) || String(reason),",
-    '      reason && reason.stack',
-    '    );',
+    "    push((reason && reason.message) || String(reason), reason && reason.stack);",
+    "    post('mf-preview-error', { errors: errors.slice(-3), consoleError: String((reason && reason.message) || reason) });",
+    '  });',
+    '  ["log", "warn", "error", "info"].forEach(function (level) {',
+    '    var original = console[level];',
+    '    console[level] = function () {',
+    '      original.apply(console, arguments);',
+    '      try {',
+    "        post('mf-preview-console', { level: level, text: Array.prototype.map.call(arguments, function (a) { try { return typeof a === 'object' ? JSON.stringify(a).slice(0, 300) : String(a); } catch (e) { return String(a); } }).join(' ') });",
+    '      } catch (e) {}',
+    '    };',
     '  });',
     '})();',
     '</script>'
   ].join('\n');
 }
 
-function injectErrorInterceptor(html) {
+function injectScripts(html) {
   const script = buildErrorInterceptorScript();
   const source = String(html ?? '');
 
@@ -447,13 +453,11 @@ function injectErrorInterceptor(html) {
     const insertAt = headMatch.index + headMatch[0].length;
     return source.slice(0, insertAt) + script + source.slice(insertAt);
   }
-
   const htmlMatch = /<html[^>]*>/i.exec(source);
   if (htmlMatch) {
     const insertAt = htmlMatch.index + htmlMatch[0].length;
     return source.slice(0, insertAt) + script + source.slice(insertAt);
   }
-
   return script + source;
 }
 
@@ -465,39 +469,39 @@ function pickEntryHtml(paths) {
   return anyHtml[0] || null;
 }
 
-function generateHarnessHtml(filesMap, blobUrls) {
-  const jsPaths = Object.keys(filesMap)
-    .filter((path) => /\.(?:js|mjs)$/i.test(path))
-    .sort((a, b) => a.localeCompare(b, 'en'));
-
-  const cssPaths = Object.keys(filesMap)
-    .filter((path) => /\.css$/i.test(path))
-    .sort((a, b) => a.localeCompare(b, 'en'));
-
-  const lines = ['<!DOCTYPE html>', '<html lang="ru">', '<head>', '<meta charset="UTF-8">', '<meta name="viewport" content="width=device-width, initial-scale=1.0">', '<title>MindForge Preview</title>'];
-  for (const path of cssPaths) {
-    if (blobUrls[path]) lines.push(`<link rel="stylesheet" href="${blobUrls[path]}">`);
+function generateHarnessHtml(blobUrls) {
+  const cssUrls = [];
+  const jsUrls = [];
+  for (const [path, url] of Object.entries(blobUrls)) {
+    if (/\.css$/i.test(path)) cssUrls.push(url);
+    else if (/\.m?js$/i.test(path)) jsUrls.push(url);
   }
-  lines.push('</head>', '<body>');
-  for (const path of jsPaths) {
-    if (blobUrls[path]) lines.push(`<script src="${blobUrls[path]}"></script>`);
-  }
-  lines.push('</body>', '</html>');
+
+  const lines = [
+    '<!DOCTYPE html>',
+    '<html lang="ru">',
+    '<head>',
+    '<meta charset="UTF-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+    '<title>MindForge X-Ray</title>',
+    ...cssUrls.map((url) => `<link rel="stylesheet" href="${url}">`),
+    '</head>',
+    '<body>',
+    ...jsUrls.map((url) => `<script src="${url}"></script>`),
+    '</body>',
+    '</html>'
+  ];
   return lines.join('\n');
 }
 
-/**
- * Сборщик виртуального превью: превращает .js/.css файлы проекта в
- * виртуальные Blob URL и подменяет пути import/script src/link href.
- * Возвращает { open, revoke } — open() показывает полноэкранный iframe.
- */
+/** Сборщик виртуального превью: файлы → Blob URL с переписанными путями. */
 export function buildVirtualPreview(filesMap, options = {}) {
   const map = filesMap && typeof filesMap === 'object' ? filesMap : {};
   const blobUrls = {};
   const createdUrls = [];
 
   for (const [path, content] of Object.entries(map)) {
-    if (/\.(?:js|mjs|css|json|txt|svg)$/i.test(path)) {
+    if (/\.(?:css|json|txt|svg)$/i.test(path)) {
       const blob = new Blob([String(content ?? '')], { type: mimeForPath(path) });
       const url = URL.createObjectURL(blob);
       blobUrls[path] = url;
@@ -505,13 +509,10 @@ export function buildVirtualPreview(filesMap, options = {}) {
     }
   }
 
-  // Переписываем импорты внутри всех JS-файлов (второй проход по уже
-  // созданным Blob-URL невозможен, поэтому JS-блоб создаются после правки)
   for (const [path, content] of Object.entries(map)) {
     if (/\.(?:js|mjs)$/i.test(path)) {
       const rewritten = rewriteJsImports(content, path, blobUrls);
       const blob = new Blob([rewritten], { type: 'text/javascript' });
-      URL.revokeObjectURL(blobUrls[path]);
       const url = URL.createObjectURL(blob);
       blobUrls[path] = url;
       createdUrls.push(url);
@@ -519,22 +520,17 @@ export function buildVirtualPreview(filesMap, options = {}) {
   }
 
   const entryPath = pickEntryHtml(Object.keys(map));
-  let html;
-  if (entryPath) {
-    html = rewriteHtml(map[entryPath], entryPath, blobUrls);
-  } else {
-    html = generateHarnessHtml(map, blobUrls);
-  }
+  let html = entryPath
+    ? rewriteHtml(map[entryPath], entryPath, blobUrls)
+    : generateHarnessHtml(blobUrls);
+  html = injectScripts(html);
 
-  html = injectErrorInterceptor(html);
-
-  const title = options.title || entryPath || 'Предпросмотр проекта';
   const pageUrl = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
   createdUrls.push(pageUrl);
 
   return {
     pageUrl,
-    title,
+    title: options.title || entryPath || 'X-Ray предпросмотр',
     revoke() {
       for (const url of createdUrls) {
         try {
@@ -548,12 +544,11 @@ export function buildVirtualPreview(filesMap, options = {}) {
   };
 }
 
-/* ---------- Полноэкранный iframe превью ---------- */
-
 const previewState = {
   current: null,
   messageHandler: null,
-  lastFilesMap: null
+  lastFilesMap: null,
+  lastErrors: []
 };
 
 function closePreview() {
@@ -561,9 +556,7 @@ function closePreview() {
   if (modal) modal.hidden = true;
 
   const iframe = document.getElementById('preview-iframe');
-  if (iframe) {
-    iframe.src = 'about:blank';
-  }
+  if (iframe) iframe.src = 'about:blank';
 
   if (previewState.messageHandler) {
     window.removeEventListener('message', previewState.messageHandler);
@@ -576,11 +569,23 @@ function closePreview() {
   }
 }
 
+function appendConsoleLine(level, text) {
+  const output = document.getElementById('preview-console-output');
+  if (!output) return;
+
+  const line = document.createElement('div');
+  line.textContent = `[${level}] ${String(text).slice(0, 500)}`;
+  if (level === 'error') line.style.color = '#FF9C9C';
+  else if (level === 'warn') line.style.color = '#FFD08A';
+  output.appendChild(line);
+  output.scrollTop = output.scrollHeight;
+}
+
 function openPreviewWithMap(filesMap, sourceLabel) {
   const modal = document.getElementById('modal-preview');
   const iframe = document.getElementById('preview-iframe');
   if (!modal || !iframe) {
-    toast('Окно превью недоступно в этой сборке', 'error');
+    toast('Окно X-Ray превью недоступно в этой сборке', 'error');
     return;
   }
 
@@ -589,43 +594,39 @@ function openPreviewWithMap(filesMap, sourceLabel) {
   const preview = buildVirtualPreview(filesMap, { title: sourceLabel });
   previewState.current = preview;
   previewState.lastFilesMap = filesMap;
+  previewState.lastErrors = [];
 
-  iframe.src = preview.pageUrl;
-  modal.hidden = false;
+  const output = document.getElementById('preview-console-output');
+  if (output) output.textContent = '';
+  appendConsoleLine('info', `X-Ray превью: ${sourceLabel}`);
 
-  // Приём ошибок из iframe: кнопка «🧺 Передать ошибку Доктору»
+  const errorHost = document.getElementById('preview-error-btn-host');
+  if (errorHost) errorHost.hidden = true;
+
   previewState.messageHandler = (event) => {
     const data = event && event.data;
-    if (!data || data.type !== 'mf-preview-error') return;
+    if (!data || typeof data !== 'object') return;
 
-    const errors = Array.isArray(data.errors) && data.errors.length
-      ? data.errors
-      : [{ message: 'Неизвестная ошибка', stack: '' }];
+    if (data.type === 'mf-preview-console') {
+      appendConsoleLine(data.level || 'log', data.text || '');
+      return;
+    }
 
-    const text = [
-      '🧺 Ошибка при локальном запуске проекта (превью):',
-      '',
-      ...errors.map((error, index) => {
-        const parts = [`#${index + 1}: ${error.message}`];
-        if (error.stack) parts.push(error.stack.slice(0, 1500));
-        return parts.join('\n');
-      }),
-      '',
-      'Найди первопричину сбоя, назови точный файл и строку, затем предоставь полный исправленный код файла.'
-    ].join('\n');
-
-    closePreview();
-    sendTextToDoctor(text, {
-      toast: 'Ошибка превью передана Доктору',
-      toastType: 'warning',
-      toastTimeout: 4000
-    });
+    if (data.type === 'mf-preview-error') {
+      if (data.consoleError) appendConsoleLine('error', data.consoleError);
+      previewState.lastErrors = Array.isArray(data.errors) && data.errors.length
+        ? data.errors
+        : [{ message: data.consoleError || 'Неизвестная ошибка', stack: '' }];
+      if (errorHost) errorHost.hidden = false;
+    }
   };
 
   window.addEventListener('message', previewState.messageHandler);
+  iframe.src = preview.pageUrl;
+  modal.hidden = false;
 }
 
-/** Превью из файлов ответа Техника (работает до коммита). */
+/** Превью из файлов ответа Техника (до коммита). */
 export function openPreviewForFiles(files) {
   const filesMap = {};
   for (const file of files || []) {
@@ -644,27 +645,15 @@ export async function openPreviewFromRepo() {
     return;
   }
 
-  toast('⏳ Собираем файлы проекта для превью…', 'info', 2500);
+  toast('⏳ Собираем файлы проекта для X-Ray превью…', 'info', 2500);
 
   try {
-    const paths = await ctx.client.listAllPaths();
-    const filesMap = {};
-
-    const textPaths = paths.filter((path) =>
-      /\.(?:html?|js|mjs|css|json|txt|svg)$/i.test(path)
-    );
-
-    for (const path of textPaths) {
-      const file = await ctx.client.getFile(path);
-      if (file) filesMap[path] = file.content;
-    }
-
-    if (!Object.keys(filesMap).length) {
+    const state = await ctx.client.getRepoCodeMap();
+    if (!Object.keys(state.filesMap).length) {
       toast('В репозитории нет файлов для превью', 'warning');
       return;
     }
-
-    openPreviewWithMap(filesMap, `${ctx.project.name} — превью`);
+    openPreviewWithMap(state.filesMap, `${ctx.project.name} — X-Ray`);
   } catch (error) {
     toast(`Не удалось собрать превью: ${error.message}`, 'error');
   }
@@ -683,7 +672,56 @@ function bindPreviewControls() {
       }
       const map = previewState.lastFilesMap;
       closePreview();
-      openPreviewWithMap(map, 'Превью (перезагрузка)');
+      openPreviewWithMap(map, 'X-Ray (перезагрузка)');
+    });
+  }
+
+  const consoleBtn = document.getElementById('btn-preview-console');
+  if (consoleBtn) {
+    consoleBtn.addEventListener('click', () => {
+      const consolePanel = document.getElementById('preview-console');
+      if (consolePanel) consolePanel.hidden = !consolePanel.hidden;
+    });
+  }
+
+  const consoleClear = document.getElementById('btn-preview-console-clear');
+  if (consoleClear) {
+    consoleClear.addEventListener('click', () => {
+      const output = document.getElementById('preview-console-output');
+      if (output) output.textContent = '';
+    });
+  }
+
+  const consoleClose = document.getElementById('btn-preview-console-close');
+  if (consoleClose) {
+    consoleClose.addEventListener('click', () => {
+      const consolePanel = document.getElementById('preview-console');
+      if (consolePanel) consolePanel.hidden = true;
+    });
+  }
+
+  const toDoctorBtn = document.getElementById('btn-preview-to-doctor');
+  if (toDoctorBtn) {
+    toDoctorBtn.addEventListener('click', async () => {
+      const errors = previewState.lastErrors || [];
+      const text = [
+        '🩺 Ошибка при локальном X-Ray запуске проекта:',
+        '',
+        ...errors.map((error, index) => {
+          const parts = [`#${index + 1}: ${error.message}`];
+          if (error.stack) parts.push(String(error.stack).slice(0, 1500));
+          return parts.join('\n');
+        }),
+        '',
+        'Найди первопричину сбоя, назови точный файл и строку, затем предоставь полный исправленный код файла.'
+      ].join('\n');
+
+      closePreview();
+      await sendTextToDoctor(text, {
+        toast: 'Ошибка превью передана Доктору',
+        toastType: 'warning',
+        toastTimeout: 4000
+      });
     });
   }
 
@@ -696,43 +734,14 @@ function bindPreviewControls() {
 }
 
 /* =========================================================================
-   4. Вкладка «Файлы»: дерево, редактор, кольцо точек, удаление, сброс
+   4. Вкладка «Файлы»: дерево, кольцо точек, удаление, сброс
    ========================================================================= */
 
 const filesState = {
-  paths: [],
   selected: new Set(),
   newFileMode: false,
   deleteBtn: null
 };
-
-/** Порог «тяжёлого» файла в байтах (~4 000 токенов ≈ 12 КБ) для подсказки. */
-const HEAVY_FILE_HINT_BYTES = 12000;
-
-async function fetchSizesMap(client) {
-  const sizes = {};
-  try {
-    const headSha = await client.getHeadSha();
-    if (!headSha) return sizes;
-
-    const commitResp = await client.request(
-      `/repos/${client.owner}/${client.repo}/git/commits/${headSha}`
-    );
-    if (!commitResp.ok || !commitResp.data || !commitResp.data.tree) return sizes;
-
-    const tree = await client.getTree(commitResp.data.tree.sha);
-    if (tree && Array.isArray(tree.tree)) {
-      for (const item of tree.tree) {
-        if (item.type === 'blob') {
-          sizes[item.path] = Number(item.size) || 0;
-        }
-      }
-    }
-  } catch {
-    /* размеры недоступны — кнопка ✂️ просто не покажется */
-  }
-  return sizes;
-}
 
 export async function refreshFilesView() {
   const view = document.getElementById('view-files');
@@ -748,7 +757,7 @@ export async function refreshFilesView() {
     h('span', {
       class: 'toolbar-status',
       text: ctx.project
-        ? `${ctx.project.owner}/${ctx.project.repo} · ${ctx.project.branch || 'main'}`
+        ? `${ctx.project.owner}/${ctx.project.repo} · ${ctx.client ? ctx.client.branch : ctx.project.branch}`
         : 'Файлы репозитория'
     })
   );
@@ -781,6 +790,15 @@ export async function refreshFilesView() {
         filesState.newFileMode = !filesState.newFileMode;
         refreshFilesView();
       }
+    })
+  );
+
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: '📦 Библиотеки (Libs)',
+      onclick: openLibrariesManager
     })
   );
 
@@ -831,19 +849,16 @@ export async function refreshFilesView() {
     }
     toast(`Не удалось загрузить дерево файлов: ${error.message}`, 'error', 5000);
   }
-  filesState.paths = paths;
 
   if (!paths.length) {
     listWrap.appendChild(buildEmptyRepoPlate(ctx));
   } else {
-    const sizes = await fetchSizesMap(ctx.client);
     for (const path of paths) {
-      listWrap.appendChild(buildFileRow(path, ctx, sizes[path] || 0));
+      listWrap.appendChild(buildFileRow(path, ctx));
     }
   }
   view.appendChild(listWrap);
 
-  // Кольцо автосохранения + золотые вехи
   view.appendChild(await buildCheckpointsSection(ctx));
   updateDeleteButton();
 }
@@ -888,18 +903,15 @@ function updateDeleteButton() {
   filesState.deleteBtn.textContent = `🗑 Удалить выбранные (${filesState.selected.size})`;
 }
 
-function buildFileRow(path, ctx, sizeBytes) {
+function buildFileRow(path, ctx) {
   const row = h('label', { class: 'toggle-row', style: 'padding:6px 4px;' });
 
   const checkbox = h('input', {
     type: 'checkbox',
     class: 'toggle-checkbox',
     onchange: (event) => {
-      if (event.target.checked) {
-        filesState.selected.add(path);
-      } else {
-        filesState.selected.delete(path);
-      }
+      if (event.target.checked) filesState.selected.add(path);
+      else filesState.selected.delete(path);
       updateDeleteButton();
     }
   });
@@ -907,25 +919,21 @@ function buildFileRow(path, ctx, sizeBytes) {
   const nameSpan = h('span', { class: 'file-name', text: path, style: 'cursor:pointer;' });
   nameSpan.addEventListener('click', () => openFileEditor(path, false, ctx));
 
-  const sizeLabel = h('span', { class: 'file-size', text: sizeBytes ? `${Math.round(sizeBytes / 1024)} КБ` : '' });
-
   row.appendChild(checkbox);
   row.appendChild(nameSpan);
-  row.appendChild(sizeLabel);
 
-  // ✂️ Разделить модуль — рядом с тяжёлыми файлами
-  if (sizeBytes > HEAVY_FILE_HINT_BYTES && /\.(?:js|mjs|html?)$/i.test(path)) {
+  if (/\.(?:js|mjs|html?)$/i.test(path) && !path.startsWith(`${LIBRARY_DIR}/`)) {
     const splitBtn = h('button', {
       type: 'button',
       class: 'btn btn-warning btn-mini',
       style: 'margin-left:4px;',
-      text: '✂️ Разделить модуль',
+      text: '✂️ Разделить',
       onclick: async () => {
         try {
           const file = await ctx.client.getFile(path);
           const content = file ? file.content : '';
           if (!isHeavyFile(path, content)) {
-            toast(`Файл «${path}» уже не тяжёлый — разделение не требуется`, 'info');
+            toast(`Файл «${path}» не тяжёлый — разделение не требуется`, 'info');
             return;
           }
           const task = buildSplitModuleTask(path, content);
@@ -950,9 +958,8 @@ function buildNewFileForm(ctx) {
 
   const input = h('input', {
     type: 'text',
-    class: 'settings-input',
     placeholder: 'src/module.js',
-    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+    style: INLINE_INPUT_STYLE
   });
 
   const row = h('div', { class: 'paste-area-row' });
@@ -991,8 +998,6 @@ function buildNewFileForm(ctx) {
   return form;
 }
 
-/* ---------- Полноэкранный редактор файла ---------- */
-
 function openFileEditor(path, isNew, ctx) {
   const overlay = h('div', { class: 'modal-overlay', role: 'dialog', 'aria-modal': 'true' });
   const modal = h('div', { class: 'modal' });
@@ -1011,11 +1016,8 @@ function openFileEditor(path, isNew, ctx) {
           toast('Синтаксис корректен ✓', 'success');
         } else {
           const err = result.errors[0];
-          toast(
-            `Ошибка: ${err.path}${err.error && err.error.line ? ` строка ${err.error.line}` : ''}: ${err.error.message}`,
-            'error',
-            6000
-          );
+          const line = err.error && err.error.line ? err.error.line : '?';
+          toast(`Ошибка: строка ${line}: ${err.error.message}`, 'error', 6000);
         }
       }
     })
@@ -1079,27 +1081,34 @@ function openFileEditor(path, isNew, ctx) {
 }
 
 async function saveEditedFile(path, content, ctx, overlay) {
+  const secretScan = scanFilesForSecrets([{ path, content }]);
+  if (!secretScan.ok) {
+    toast('🔑 Обнаружен живой ключ — сохранение заблокировано. Удалите секрет.', 'error', 8000);
+    return;
+  }
+
   const validation = validateFilesSyntax([{ path, content }]);
   if (!validation.ok) {
     const err = validation.errors[0];
+    const line = err.error && err.error.line ? err.error.line : '?';
     const confirmed = window.confirm(
-      `⚠️ В файле ${err.path}${err.error && err.error.line ? ` (строка ${err.error.line})` : ''} синтаксическая ошибка:\n${err.error.message}\n\nВсё равно запушить в GitHub?`
+      `⚠️ Синтаксическая ошибка (строка ${line}):\n${err.error.message}\n\nВсё равно запушить?`
     );
     if (!confirmed) return;
   }
 
   const entries = [{ path, content }];
 
-  // Pre-commit проверка связей
   try {
-    const links = await ctx.client.checkLinksForCommit(entries);
-    if (links && !links.ok) {
-      const list = links.broken.slice(0, 5).map((item) => `${item.file} → ${item.target}`).join('\n');
-      const confirmed = window.confirm(`⚠️ Оборванные связи:\n${list}\n\nПродолжить?`);
+    const repoState = await ctx.client.getRepoCodeMap();
+    const links = validateImportsAndLinks(entries, repoState.paths, { repoFilesMap: repoState.filesMap });
+    if (!links.ok) {
+      const parts = links.broken.slice(0, 5).map((item) => `${item.file} → ${item.target}`);
+      for (const violation of links.orderViolations.slice(0, 3)) {
+        parts.push(`${violation.file}: ${violation.reason}`);
+      }
+      const confirmed = window.confirm(`⚠️ Оборванные связи:\n${parts.join('\n')}\n\nПродолжить?`);
       if (!confirmed) return;
-    }
-    if (links && links.orphans && links.orphans.length) {
-      toast(`⚠️ Сироты: ${links.orphans.slice(0, 3).join(', ')}`, 'warning', 6000);
     }
   } catch {
     /* проверка связей необязательна */
@@ -1115,25 +1124,11 @@ async function saveEditedFile(path, content, ctx, overlay) {
 
     toast(`Файл «${path}» сохранён и запушен`, 'success');
     notifyCommit('file-edit');
-
-    if (statePanelAutoMap()) {
-      try {
-        await ctx.client.rebuildArchitectureMap();
-      } catch {
-        /* авто-карта необязательна */
-      }
-    }
-
     overlay.remove();
     refreshFilesView();
   } catch (error) {
     toast(`Не удалось сохранить файл: ${error.message}`, 'error', 6000);
   }
-}
-
-function statePanelAutoMap() {
-  const chat = getChatState();
-  return Boolean(chat && chat.panel && chat.panel.autoFileMap !== false);
 }
 
 async function handleMassDelete() {
@@ -1152,22 +1147,6 @@ async function handleMassDelete() {
   if (ctx.reason) {
     toast('Нет доступа к GitHub', 'warning');
     return;
-  }
-
-  const entries = paths.map((path) => ({ path, content: null }));
-
-  // Убедимся, что удаление не оставит оборванных импортов у соседних файлов
-  try {
-    const links = await ctx.client.checkLinksForCommit(entries);
-    if (links && !links.ok) {
-      const list = links.broken.slice(0, 5).map((item) => `${item.file} → ${item.target}`).join('\n');
-      const go = window.confirm(
-        `⚠️ После удаления останутся оборванные связи:\n${list}\n\nВсё равно удалить?`
-      );
-      if (!go) return;
-    }
-  } catch {
-    /* ignore */
   }
 
   try {
@@ -1197,17 +1176,18 @@ async function handleProjectReset() {
   }
 
   const confirmed = window.confirm(
-    '⚠️ Полный сброс проекта до нуля?\n\nДерево ветки на GitHub будет атомарно перезаписано на чистые ARCHITECTURE.md, DEVLOG.md и .ai-rules.md, а ВСЕ старые ветки чатов, кольцо точек, горячий слот и журнал чеков будут удалены из памяти приложения безвозвратно.'
+    '⚠️ Полный сброс проекта до нуля?\n\nДерево ветки на GitHub будет перезаписано на чистые ARCHITECTURE.md, DEVLOG.md и .ai-rules.md, ветки чатов, кольцо точек, горячий слот и чеки будут удалены безвозвратно.'
   );
   if (!confirmed) return;
 
-  const second = window.confirm('Повторное подтверждение: действие необратимо. Продолжить?');
-  if (!second) return;
+  const keepLibs = window.confirm('Сохранить папку сторонних библиотек libs/?');
+  if (!window.confirm('Повторное подтверждение: действие необратимо. Продолжить?')) return;
 
   try {
     toast('Сбрасываем репозиторий на GitHub…', 'info', 4000);
     await ctx.client.resetProjectToClean(
       { ...CLEAN_PROJECT_FILES },
+      keepLibs,
       'MindForge: полный сброс проекта до нуля'
     );
 
@@ -1230,7 +1210,7 @@ async function handleProjectReset() {
     notifyCommit('project-reset');
     refreshFilesView();
   } catch (error) {
-    toast(`Ошибка сброса проекта: ${error.message}`, 'error', 6000);
+    toast(`Ошибка сброса: ${error.message}`, 'error', 6000);
   }
 }
 
@@ -1243,13 +1223,10 @@ async function handlePinCurrentState() {
 
   try {
     toast('⏳ Читаем файлы для закрепления вехи…', 'info', 2500);
-    const paths = await ctx.client.listAllPaths();
+    const state = await ctx.client.getRepoCodeMap();
     const files = [];
-    for (const path of paths) {
-      if (/\.(?:html?|js|mjs|css|json|md)$/i.test(path)) {
-        const file = await ctx.client.getFile(path);
-        if (file) files.push({ path, content: file.content });
-      }
+    for (const [path, content] of Object.entries(state.filesMap)) {
+      files.push({ path, content });
     }
 
     if (!files.length) {
@@ -1259,7 +1236,6 @@ async function handlePinCurrentState() {
 
     await createPinnedMilestone(ctx.project.id, files, '⭐ Золотая веха');
     toast('⭐ Золотая веха закреплена (кольцо автоочистки её не тронет)', 'success');
-    refreshFilesView();
   } catch (error) {
     toast(`Не удалось закрепить веху: ${error.message}`, 'error', 6000);
   }
@@ -1273,7 +1249,7 @@ async function buildCheckpointsSection(ctx) {
   section.appendChild(
     h('p', {
       class: 'form-hint',
-      text: 'Кольцо хранит 10 последних рабочих точек (самая старая перезаписывается). ⭐ Золотые вехи — до 3 на проект, автоочистка их не трогает.'
+      text: 'Кольцо хранит 10 последних рабочих точек, ⭐ золотые вехи — до 3 на проект (автоочистка их не трогает).'
     })
   );
 
@@ -1296,18 +1272,11 @@ async function buildCheckpointsSection(ctx) {
 
   if (pinned.length) {
     section.appendChild(h('h4', { class: 'role-title', text: `⭐ Золотые вехи (${pinned.length}/3)` }));
-    for (const cp of pinned) {
-      section.appendChild(buildCheckpointRow(cp, ctx, true));
-    }
+    for (const cp of pinned) section.appendChild(buildCheckpointRow(cp, ctx, true));
   }
 
   section.appendChild(h('h4', { class: 'role-title', text: `🕑 Рабочие точки (${rolling.length}/10)` }));
-  if (!rolling.length) {
-    section.appendChild(h('div', { class: 'form-hint', text: 'Кольцо пусто.' }));
-  }
-  for (const cp of rolling) {
-    section.appendChild(buildCheckpointRow(cp, ctx, false));
-  }
+  for (const cp of rolling) section.appendChild(buildCheckpointRow(cp, ctx, false));
 
   return section;
 }
@@ -1409,16 +1378,129 @@ function buildCheckpointRow(cp, ctx, isPinned) {
 }
 
 /* =========================================================================
-   5. Модальное окно «+ Файлы» — корзина контекста из файлов репозитория
+   5. Менеджер библиотек (Libs)
+   ========================================================================= */
+
+async function openLibrariesManager() {
+  const ctx = await getActiveContext();
+  if (ctx.reason) {
+    toast('Нет доступа к GitHub — проверьте профиль ключа', 'warning');
+    return;
+  }
+
+  const modal = ensureModal('modal-libraries', '📦 Библиотеки (Libs)');
+  const body = modal.querySelector('.modal-body');
+  body.innerHTML = '';
+  modal.hidden = false;
+
+  body.appendChild(
+    h('p', {
+      class: 'form-hint',
+      text: 'Подключение библиотеки в libs/ генерирует компактную шпаргалку <имя>.api.md с публичным API и помечает тяжёлый файл в ARCHITECTURE.md как «читать только .api.md».'
+    })
+  );
+
+  const list = h('div', { class: 'view', style: 'overflow:auto;max-height:30vh;' });
+
+  let libs = [];
+  try {
+    const paths = await ctx.client.listAllPaths();
+    libs = paths.filter((path) => path.startsWith(`${LIBRARY_DIR}/`));
+  } catch {
+    libs = [];
+  }
+
+  if (!libs.length) {
+    list.appendChild(h('div', { class: 'form-hint', text: 'В libs/ пока нет библиотек.' }));
+  } else {
+    for (const libPath of libs) {
+      list.appendChild(
+        h('div', {
+          class: 'file-card-row',
+          style: 'padding:6px 10px;font-size:12px;',
+          text: libPath
+        })
+      );
+    }
+  }
+  body.appendChild(list);
+
+  const nameInput = h('input', {
+    type: 'text',
+    placeholder: 'libs/library.js',
+    style: INLINE_INPUT_STYLE
+  });
+
+  const contentInput = h('textarea', {
+    rows: 6,
+    placeholder: 'Вставьте полный код библиотеки…',
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);resize:vertical;min-height:120px;font-family:var(--font-mono);font-size:12px;'
+  });
+
+  body.appendChild(field('Путь в libs/', nameInput));
+  body.appendChild(field('Код библиотеки', contentInput));
+
+  const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;' });
+
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '📦 Подключить библиотеку',
+      onclick: async () => {
+        const path = nameInput.value.trim().replace(/^\/+/, '');
+        const content = contentInput.value;
+        if (!path || !content) {
+          toast('Укажите путь и код библиотеки', 'warning');
+          return;
+        }
+        const finalPath = path.startsWith(`${LIBRARY_DIR}/`) ? path : `${LIBRARY_DIR}/${path}`;
+
+        const secretScan = scanFilesForSecrets([{ path: finalPath, content }]);
+        if (!secretScan.ok) {
+          toast('🔑 В коде библиотеки обнаружен живой ключ — подключение заблокировано', 'error', 8000);
+          return;
+        }
+
+        try {
+          const result = await ctx.client.indexLibraryFile(finalPath, content);
+          toast(
+            `Библиотека подключена: ${result.apiDocPath}${result.heavy ? ' (тяжёлая — читайте .api.md)' : ''}`,
+            'success',
+            6000
+          );
+          notifyCommit('library-index');
+          modal.hidden = true;
+        } catch (error) {
+          toast(`Не удалось подключить библиотеку: ${error.message}`, 'error', 6000);
+        }
+      }
+    })
+  );
+
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      text: 'Закрыть',
+      onclick: () => {
+        modal.hidden = true;
+      }
+    })
+  );
+
+  body.appendChild(actions);
+}
+
+/* =========================================================================
+   6. «+ Файлы» в корзину контекста
    ========================================================================= */
 
 export async function openRepoFilesPicker() {
   const ctx = await getActiveContext();
   if (ctx.reason) {
     toast(
-      ctx.reason === 'no-project'
-        ? 'Сначала выберите проект'
-        : 'Нет доступа к GitHub — проверьте профиль ключа',
+      ctx.reason === 'no-project' ? 'Сначала выберите проект' : 'Нет доступа к GitHub',
       'warning'
     );
     return;
@@ -1432,7 +1514,7 @@ export async function openRepoFilesPicker() {
   body.appendChild(
     h('p', {
       class: 'form-hint',
-      text: 'Выберите файлы репозитория — точный вес каждого файла в токенах и рублях будет показан до добавления в корзину чата.'
+      text: 'Вес каждого файла в токенах и рублях показывается до добавления в корзину чата.'
     })
   );
 
@@ -1464,7 +1546,11 @@ export async function openRepoFilesPicker() {
   const listWrap = h('div', { class: 'view', style: 'overflow:auto;max-height:46vh;' });
   const checkedMap = new Map();
 
-  const weightLine = h('div', { class: 'form-hint', style: 'margin-top:6px;', text: 'Выбрано: 0 файлов · 0 токенов · 0 ₽' });
+  const weightLine = h('div', {
+    class: 'form-hint',
+    style: 'margin-top:6px;',
+    text: 'Выбрано: 0 файлов · 0 токенов · 0 ₽'
+  });
 
   const updateWeightLine = () => {
     let tokens = 0;
@@ -1541,7 +1627,9 @@ export async function openRepoFilesPicker() {
       type: 'button',
       class: 'btn btn-ghost',
       text: 'Отмена',
-      onclick: () => { modal.hidden = true; }
+      onclick: () => {
+        modal.hidden = true;
+      }
     })
   );
 
@@ -1550,7 +1638,7 @@ export async function openRepoFilesPicker() {
 }
 
 /* =========================================================================
-   6. Шторка «Память проекта 🧠»
+   7. Шторка «Память проекта 🧠»
    ========================================================================= */
 
 const memoryState = {
@@ -1634,7 +1722,7 @@ function renderMemoryDoc() {
   content.innerHTML = '';
 
   const docName = memoryState.activeDoc;
-  const text = memoryState.files[docName];
+  const text = memoryState.files[docName] || '';
 
   const toolbar = h('div', { class: 'paste-area-row', style: 'margin-bottom:8px;' });
 
@@ -1656,7 +1744,7 @@ function renderMemoryDoc() {
       class: 'btn btn-ghost btn-mini',
       text: '📋 Копировать',
       onclick: async () => {
-        const ok = await copyToClipboard(text || '');
+        const ok = await copyToClipboard(text);
         toast(ok ? 'Скопировано' : 'Не удалось скопировать', ok ? 'success' : 'error');
       }
     })
@@ -1670,7 +1758,7 @@ function renderMemoryDoc() {
       style: 'min-height:50vh;border:1px solid var(--border-2);border-radius:12px;',
       spellcheck: 'false'
     });
-    textarea.value = text || '';
+    textarea.value = text;
 
     const saveRow = h('div', { class: 'paste-area-row', style: 'margin:8px 0;' });
 
@@ -1735,10 +1823,9 @@ async function saveMemoryDoc(docName, contentText) {
   }
 }
 
-/** 🔄 Пересобрать карту: живое дерево + карта зависимостей в ARCHITECTURE.md. */
+/** 🔄 Карта: пересборка живого дерева и графа зависимостей. */
 async function handleRebuildMap() {
   const ctx = await getActiveContext();
-  const content = document.getElementById('memory-doc-content');
   if (ctx.reason) {
     toast('Нет доступа к GitHub', 'warning');
     return;
@@ -1752,17 +1839,11 @@ async function handleRebuildMap() {
     await loadMemoryFiles();
   } catch (error) {
     toast(`Не удалось пересобрать карту: ${error.message}`, 'error', 6000);
-    if (content) {
-      content.innerHTML = '';
-      content.appendChild(
-        h('div', { class: 'form-hint', text: `Ошибка пересборки карты: ${error.message}` })
-      );
-    }
   }
 }
 
 /* =========================================================================
-   7. «Книга проекта / Мастер-Архив (PROJECT_CODEX.md)»
+   8. «Книга проекта / Мастер-Архив (PROJECT_CODEX.md)»
    ========================================================================= */
 
 const codexState = { text: '', generatedAt: null };
@@ -1774,7 +1855,7 @@ export async function openCodexModal() {
 
   if (codexState.text) {
     renderCodexContent();
-    setCodexStatus(`PROJECT_CODEX.md · ${formatBytes(codexState.text.length)} · ${codexState.generatedAt}`);
+    setCodexStatus(`PROJECT_CODEX.md · ${formatBytes(codexState.text.length)} · готов`);
   } else {
     setCodexStatus('Нажмите «⚙️ Собрать / обновить кодекс»');
   }
@@ -1842,120 +1923,21 @@ async function exportCodexToFile() {
     return;
   }
 
-  const filename = 'PROJECT_CODEX.md';
+  const result = await exportFileReliably('PROJECT_CODEX.md', text, 'text/markdown');
 
-  try {
-    if (window.showSaveFilePicker) {
-      try {
-        const handle = await window.showSaveFilePicker({
-          suggestedName: filename,
-          types: [{ description: 'Markdown', accept: { 'text/markdown': ['.md'] } }]
-        });
-        const writable = await handle.createWritable();
-        await writable.write(text);
-        await writable.close();
-        toast('Мастер-архив сохранён в выбранный файл ✓', 'success');
-        return;
-      } catch (error) {
-        if (error.name === 'AbortError') {
-          toast('Экспорт отменён', 'info');
-          return;
-        }
-      }
+  if (result.ok) {
+    if (result.method === 'filesystem') {
+      toast(`Мастер-архив сохранён: ${result.path}`, 'success', 6000);
+    } else if (result.method === 'share') {
+      toast('Мастер-архив передан через «Поделиться» ✓', 'success');
+    } else {
+      toast('Файл PROJECT_CODEX.md скачан ✓', 'success');
     }
-
-    if (navigator.canShare) {
-      try {
-        const blob = new Blob([text], { type: 'text/markdown' });
-        const file = new File([blob], filename, { type: 'text/markdown' });
-        if (navigator.canShare({ files: [file] })) {
-          await navigator.share({
-            files: [file],
-            title: 'PROJECT_CODEX.md',
-            text: 'Мастер-архив проекта MindForge'
-          });
-          toast('Мастер-архив передан через «Поделиться» ✓', 'success');
-          return;
-        }
-      } catch (error) {
-        if (error.name === 'AbortError') {
-          toast('Экспорт отменён', 'info');
-          return;
-        }
-      }
-    }
-
-    const blob = new Blob([text], { type: 'text/markdown' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast('Файл PROJECT_CODEX.md скачан ✓', 'success');
-  } catch (error) {
-    toast(`Ошибка экспорта: ${error.message}`, 'error');
+  } else if (result.canceled) {
+    toast('Экспорт отменён', 'info');
+  } else {
+    toast(`Ошибка экспорта: ${result.error || 'неизвестная'}`, 'error');
   }
-}
-
-/* ---------- Восстановление проекта из PROJECT_CODEX.md ---------- */
-
-/** Парсер PROJECT_CODEX.md: Паспорт проекта + вшитые блоки кода. */
-export function parseProjectCodex(text) {
-  const source = String(text ?? '');
-  const lines = source.split('\n');
-
-  const passportRow = (label) => {
-    const re = new RegExp(`\\|\\s*${label}\\s*\\|\\s*(.+?)\\s*\\|`);
-    const match = re.exec(source);
-    return match ? match[1].trim() : '';
-  };
-
-  const passport = {
-    name: passportRow('Название'),
-    repo: passportRow('Репозиторий'),
-    branch: passportRow('Ветка'),
-    platform: passportRow('Платформа'),
-    stack: passportRow('Стек'),
-    constraints: passportRow('Ограничения')
-  };
-
-  const files = {};
-  const headerRe = /^###\s*📄\s*`([^`]+)`\s*$/;
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const match = headerRe.exec(lines[i]);
-    if (!match) continue;
-
-    const path = match[1].trim().replace(/\\`/g, '`');
-
-    let fenceLine = -1;
-    for (let j = i + 1; j < Math.min(i + 6, lines.length); j += 1) {
-      if (/^`{3,}/.test(lines[j])) {
-        fenceLine = j;
-        break;
-      }
-    }
-    if (fenceLine === -1) continue;
-
-    const fence = lines[fenceLine].match(/^(`{3,})/)[1];
-
-    let endLine = -1;
-    for (let j = fenceLine + 1; j < lines.length; j += 1) {
-      if (lines[j].trim() === fence) {
-        endLine = j;
-        break;
-      }
-    }
-    if (endLine === -1) continue;
-
-    files[path] = lines.slice(fenceLine + 1, endLine).join('\n');
-    i = endLine;
-  }
-
-  return { passport, files };
 }
 
 async function restoreFromCodex(file) {
@@ -2007,7 +1989,7 @@ async function restoreFromCodex(file) {
     await setActiveProject(project.id);
 
     const confirmed = window.confirm(
-      `✅ Проект «${project.name}» восстановлен в приложении.\n\nНайдено файлов: ${fileCount}.\n\n🚀 Развернуть все файлы проекта на GitHub одним атомарным коммитом?`
+      `Проект «${project.name}» восстановлен в приложении.\n\nНайдено файлов: ${fileCount}.\n\nРазвернуть все файлы проекта на GitHub одним атомарным коммитом?`
     );
     if (!confirmed) {
       switchView('chat');
@@ -2037,7 +2019,7 @@ async function restoreFromCodex(file) {
     await client.commitEntries(entries, 'MindForge: разворачивание проекта из PROJECT_CODEX.md');
 
     notifyCommit('codex-restore');
-    toast(`🚀 Проект развёрнут на GitHub: ${fileCount} файлов одним коммитом ✓`, 'success', 6000);
+    toast(`Проект развёрнут на GitHub: ${fileCount} файлов одним коммитом ✓`, 'success', 6000);
     switchView('chat');
   } catch (error) {
     toast(`Ошибка восстановления: ${error.message}`, 'error', 6000);
@@ -2045,7 +2027,7 @@ async function restoreFromCodex(file) {
 }
 
 /* =========================================================================
-   8. Журнал чеков по запросам (последние 25)
+   9. Журнал чеков по запросам
    ========================================================================= */
 
 export async function openReceiptsModal() {
@@ -2056,15 +2038,18 @@ export async function openReceiptsModal() {
     return;
   }
 
-  const modal = ensureModal('modal-receipts', '🧾 Журнал чеков по запросам');
-  const body = modal.querySelector('.modal-body');
+  const modal = document.getElementById('modal-receipts')
+    || ensureModal('modal-receipts', '🧾 Журнал чеков по запросам');
+  const body = modal.querySelector('.modal-body') || document.getElementById('receipts-body');
+  if (!body) return;
+
   body.innerHTML = '';
   modal.hidden = false;
 
   body.appendChild(
     h('p', {
       class: 'form-hint',
-      text: 'Последние 25 запросов проекта: время, роль, модель, вход/выход токенов и стоимость в выбранной валюте.'
+      text: 'Последние 25 запросов проекта: время, роль, модель, вход/выход токенов и стоимость.'
     })
   );
 
@@ -2102,13 +2087,12 @@ export async function openReceiptsModal() {
     });
 
     const time = String(receipt.createdAt || '').slice(11, 16) || '—';
-    const inOut = `${formatTokens(receipt.tokensIn)}/${formatTokens(receipt.tokensOut)}`;
     const model = receipt.model ? String(receipt.model).slice(0, 20) : '—';
 
     row.appendChild(h('span', { class: 'file-size', text: time }));
     row.appendChild(h('span', { class: 'file-size', text: receipt.room }));
     row.appendChild(h('span', { class: 'file-name', text: model }));
-    row.appendChild(h('span', { class: 'file-size', text: inOut }));
+    row.appendChild(h('span', { class: 'file-size', text: `${formatTokens(receipt.tokensIn)}/${formatTokens(receipt.tokensOut)}` }));
     row.appendChild(h('span', {
       class: 'syntax-state syntax-ok',
       text: receipt.costFormatted || formatCost(receipt.cost)
@@ -2145,8 +2129,7 @@ export async function openReceiptsModal() {
       class: 'btn btn-danger-soft btn-mini',
       text: '🗑 Очистить чеки',
       onclick: async () => {
-        const confirmed = window.confirm('Очистить журнал чеков проекта?');
-        if (!confirmed) return;
+        if (!window.confirm('Очистить журнал чеков проекта?')) return;
         await clearReceipts(projectId);
         toast('Журнал чеков очищен', 'info');
         openReceiptsModal();
@@ -2158,7 +2141,7 @@ export async function openReceiptsModal() {
 }
 
 /* =========================================================================
-   9. Вкладка «Проекты»: список + редактирование Паспорта на лету
+   10. Вкладка «Проекты»: список + редактирование Паспорта на лету
    ========================================================================= */
 
 export async function renderProjectsView() {
@@ -2257,11 +2240,12 @@ function buildProjectCard(project, activeProjectId, keyProfiles) {
   );
   card.appendChild(header);
 
+  const platform = (project.passport && project.passport.platform) || 'платформа не задана';
   card.appendChild(
     h('div', {
       class: 'form-hint',
       style: 'padding:4px 10px;',
-      text: `${project.owner || '—'}/${project.repo || '—'} · ветка ${project.branch || 'main'} · ${(project.passport && project.passport.platform) || 'платформа не задана'}`
+      text: `${project.owner || '—'}/${project.repo || '—'} · ветка ${project.branch || 'main'} · ${platform}`
     })
   );
 
@@ -2302,16 +2286,16 @@ function buildProjectCard(project, activeProjectId, keyProfiles) {
 
   const platformInput = h('input', {
     type: 'text',
-    value: (project.passport && project.passport.platform) || '',
     placeholder: 'Например: Android APK (Capacitor)',
-    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+    value: (project.passport && project.passport.platform) || '',
+    style: INLINE_INPUT_STYLE
   });
 
   const stackInput = h('input', {
     type: 'text',
-    value: (project.passport && project.passport.stack) || '',
     placeholder: 'Стек: HTML5, CSS3, Vanilla JS ES6+, Capacitor v6',
-    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+    value: (project.passport && project.passport.stack) || '',
+    style: INLINE_INPUT_STYLE
   });
 
   const constraintsArea = h('textarea', {
@@ -2323,9 +2307,9 @@ function buildProjectCard(project, activeProjectId, keyProfiles) {
 
   const branchInput = h('input', {
     type: 'text',
-    value: project.branch || 'main',
     placeholder: 'main',
-    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+    value: project.branch || 'main',
+    style: INLINE_INPUT_STYLE
   });
 
   const keySelect = h('select', {
@@ -2378,7 +2362,7 @@ function buildProjectCard(project, activeProjectId, keyProfiles) {
 }
 
 /* =========================================================================
-   10. Инициализация слушателей модальных окон
+   11. Инициализация слушателей модальных окон
    ========================================================================= */
 
 let modalsInitialized = false;
@@ -2387,7 +2371,6 @@ export function initModals() {
   if (modalsInitialized) return;
   modalsInitialized = true;
 
-  // Шторка памяти
   const memoryClose = document.getElementById('btn-memory-close');
   if (memoryClose) {
     memoryClose.addEventListener('click', () => {
@@ -2414,7 +2397,6 @@ export function initModals() {
     });
   }
 
-  // Книга проекта
   const codexClose = document.getElementById('btn-codex-close');
   if (codexClose) {
     codexClose.addEventListener('click', () => {
@@ -2480,22 +2462,26 @@ export function initModals() {
     );
   }
 
-  // «+ Файлы» в корзину контекста
-  const attachBtn = document.getElementById('btn-attach-files');
-  if (attachBtn) {
-    attachBtn.addEventListener('click', openRepoFilesPicker);
+  const receiptsClose = document.getElementById('btn-receipts-close');
+  if (receiptsClose) {
+    receiptsClose.addEventListener('click', () => {
+      const modal = document.getElementById('modal-receipts');
+      if (modal) modal.hidden = true;
+    });
   }
 
-  // Журнал чеков: клик по счётчику расходов
   const expenseCounter = document.getElementById('expense-counter');
   if (expenseCounter) {
     expenseCounter.addEventListener('click', openReceiptsModal);
   }
 
-  // Локальное превью: элементы управления
+  const attachBtn = document.getElementById('btn-attach-files');
+  if (attachBtn) {
+    attachBtn.addEventListener('click', openRepoFilesPicker);
+  }
+
   bindPreviewControls();
 
-  // Реакция на смену экрана
   window.addEventListener('mindforge:view-change', (event) => {
     const view = event.detail && event.detail.view;
     if (view === 'files') {
