@@ -2,13 +2,16 @@
    ai.js — мульти-ролевой AI-шлюз с «Конструктором Умов», Паспортом
    проекта, шпаргалками библиотек и потоковым приёмом
    -------------------------------------------------------------------------
-   • Подставляет пользовательский «Образ мышления» роли (theorist,
-     technician, doctor, direct), Паспорт проекта и шпаргалки libs/*.api.md.
+   • Подставляет пользовательский «Образ мышления» роли, Паспорт проекта
+     и шпаргалки libs/*.api.md.
    • Работает через streamChatCompletion из net.js: каждый кусок ответа
      сохраняется в crash_slot на лету; «⚡ Дописать с места обрыва».
    • «С чистого листа» — строго пустая история; temperature исключается для
-     рассуждающих моделей (иначе 400); ответ читается из content
-     и reasoning_content.
+     рассуждающих моделей (иначе 400); ответ читается из content и
+     reasoning_content.
+   • САНТИЗАЦИЯ КЛЮЧЕЙ: пустые, пробельные, 'undefined'/'null' строки
+     и placeholder-тексты в полях ролей НЕ считаются ключом — тогда
+     берётся API-ключ из профиля (как и заявлено в подсказке).
    ========================================================================= */
 
 import {
@@ -60,7 +63,58 @@ export const PANEL_DEFAULTS = Object.freeze({
 });
 
 /* =========================================================================
-   1. Образы мышления и пресеты
+   1. САНТИЗАЦИЯ КЛЮЧЕЙ — защита от пустоты-как-символа
+   -------------------------------------------------------------------------
+   Поля «Отдельный API-ключ для роли» могут содержать мусор: пробелы,
+   'undefined', 'null', текст placeholder'а. Всё это НЕ ключ — функция
+   возвращает '' и включается наследование ключа профиля.
+   ========================================================================= */
+
+/** Тексты, которые точно не являются ключами (placeholder-подсказки). */
+const NOT_A_KEY_PATTERNS = [
+  /^$/,
+  /^undefined$/i,
+  /^null$/i,
+  /^(если\s+пусто|используется|api[-\s]?ключ|ключ\s+профиля|вставьте|укажите)/i
+];
+
+export function sanitizeKey(value) {
+  if (value === null || value === undefined) return '';
+  const trimmed = String(value).trim();
+  if (!trimmed) return '';
+
+  // Явные мусорные значения
+  if (/^undefined$/i.test(trimmed) || /^null$/i.test(trimmed)) return '';
+
+  // Placeholder-тексты форм (не начинаются с реального префикса ключа)
+  if (NOT_A_KEY_PATTERNS.some((pattern) => pattern.test(trimmed))) return '';
+
+  // Слишком короткое значение — это обрывок, не ключ
+  if (trimmed.length < 12) return '';
+
+  return trimmed;
+}
+
+/** Слияние ключа роли с ключом профиля (наследование при пустоте). */
+function resolveKey(roleValue, profileValue) {
+  const roleKey = sanitizeKey(roleValue);
+  if (roleKey) return roleKey;
+  return sanitizeKey(profileValue);
+}
+
+/** То же для URL — только валидный URL без placeholder-мусора. */
+function resolveUrl(roleValue, profileValue) {
+  const clean = (v) => {
+    if (v === null || v === undefined) return '';
+    const t = String(v).trim();
+    if (!t || /^undefined$/i.test(t) || /^null$/i.test(t)) return '';
+    return t;
+  };
+  return clean(roleValue) || clean(profileValue);
+}
+
+/* =========================================================================
+   2. Образы мышления и пресеты
    ========================================================================= */
 
 export const MIND_PRESETS = Object.freeze({
@@ -150,7 +204,7 @@ export const DEFAULT_ROLE_IMAGES = Object.freeze({
 });
 
 /* =========================================================================
-   2. Пресеты площадок
+   3. Пресеты площадок
    ========================================================================= */
 
 export const PROVIDER_PRESETS = Object.freeze({
@@ -193,7 +247,7 @@ export const PROVIDER_PRESETS = Object.freeze({
 });
 
 /* =========================================================================
-   3. Протокол упаковки файлов
+   4. Протокол упаковки файлов
    ========================================================================= */
 
 const FILE_PROTOCOL = [
@@ -210,7 +264,7 @@ const FILE_PROTOCOL = [
 ].join('\n');
 
 /* =========================================================================
-   4. Утилиты
+   5. Утилиты
    ========================================================================= */
 
 export function isReasoningModel(modelId) {
@@ -284,7 +338,7 @@ export function buildHistoryWindow(messages, panel = null) {
   return kept;
 }
 
-/** Разрешение модели для роли: роль → тариф → fallback. */
+/** Разрешение модели/ключа/URL для роли с наследованием из профиля. */
 export async function resolveModelForRole({ keyId = null, role = 'direct', tariffId = 'econom' } = {}) {
   const activeKey = keyId || getActiveKeyId();
   let roleConfig = null;
@@ -307,25 +361,21 @@ export async function resolveModelForRole({ keyId = null, role = 'direct', tarif
     roleConfig,
     tariff,
     modelId:
-      (roleConfig && roleConfig.modelId) ||
-      (tariff && tariff.modelId) ||
+      (roleConfig && sanitizeKey(roleConfig.modelId) && roleConfig.modelId.trim()) ||
+      (tariff && tariff.modelId && tariff.modelId.trim()) ||
       DEFAULT_FALLBACK_MODEL,
-    baseUrl:
-      (roleConfig && roleConfig.baseUrl) ||
-      (keyProfile && keyProfile.baseUrl) ||
-      '',
-    apiKey:
-      (roleConfig && roleConfig.apiKey) ||
-      (keyProfile && keyProfile.apiKey) ||
-      ''
+    baseUrl: resolveUrl(
+      roleConfig && roleConfig.baseUrl,
+      keyProfile && keyProfile.baseUrl
+    ),
+    apiKey: resolveKey(
+      roleConfig && roleConfig.apiKey,
+      keyProfile && keyProfile.apiKey
+    )
   };
 }
 
-/**
- * Сбор шпарпауталок подключённых библиотек libs/*.api.md —
- * подставляются в системный промпт, чтобы модель знала API без чтения
- * тяжёлого кода библиотек.
- */
+/** Сбор шпаргалок подключённых библиотек libs/*.api.md. */
 export async function collectLibraryApiDocs(client) {
   const docs = {};
   if (!client || typeof client.listAllPaths !== 'function') return docs;
@@ -350,7 +400,7 @@ export async function collectLibraryApiDocs(client) {
 }
 
 /* =========================================================================
-   5. Системный промпт
+   6. Системный промпт
    ========================================================================= */
 
 export function buildSystemPrompt({
@@ -426,7 +476,7 @@ export function buildSystemPrompt({
 }
 
 /* =========================================================================
-   6. Аварийный накопитель crash_slot (на лету, с троттлингом)
+   7. Аварийный накопитель crash_slot (на лету, с троттлингом)
    ========================================================================= */
 
 const CRASH_SAVE_INTERVAL_MS = 1500;
@@ -443,7 +493,7 @@ function createCrashSaver(projectId, room) {
 }
 
 /* =========================================================================
-   7. Основной потоковый запрос
+   8. Основной потоковый запрос
    ========================================================================= */
 
 let reasoningController = null;
@@ -506,7 +556,9 @@ export async function runChat(options = {}) {
     return { status: 'error', error: err, partialText: '', phase: 'config' };
   }
   if (!resolved.apiKey) {
-    const err = new Error('Не задан API-ключ. Добавьте ключ в профиле «Умы и Ключи».');
+    const err = new Error(
+      'Не найден API-ключ: поле профиля пустое. Заполните «API-ключ шлюза» в Конструкторе Умов (секция профиля сверху) и сохраните настройки.'
+    );
     safeCall(callbacks.onError, { error: err, phase: 'config', partialText: '' });
     return { status: 'error', error: err, partialText: '', phase: 'config' };
   }
@@ -600,7 +652,7 @@ export async function runChat(options = {}) {
 }
 
 /* =========================================================================
-   8. Reasoning-стрим (content + reasoning_content)
+   9. Reasoning-стрим (content + reasoning_content)
    ========================================================================= */
 
 async function runReasoningStream({ url, headers, body, signal, callbacks, nativeHttp }) {
@@ -878,7 +930,7 @@ export function abortReasoningStream() {
 }
 
 /* =========================================================================
-   9. «⚡ Дописать с места обрыва»
+   10. «⚡ Дописать с места обрыва»
    ========================================================================= */
 
 export async function resumeChat(options = {}) {
