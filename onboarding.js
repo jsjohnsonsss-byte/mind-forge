@@ -1,12 +1,16 @@
 /* =========================================================================
-   onboarding.js — полноэкранный Мастер-путеводитель MindForge
+   onboarding.js — полноэкранный «Мастер старта (Учитель-путеводитель)»
    -------------------------------------------------------------------------
-   5 шагов:
-     1. Приветствие и обзор возможностей.
-     2. Профиль ключа: шаблон площадки, Base URL, API-ключ, GitHub-токен.
-     3. Подключение репозитория GitHub с честной проверкой доступа.
-     4. Паспорт проекта: название, платформа, стек, ключевое ограничение.
-     5. Финал: обзор и обязательное сохранение keyId в профиле проекта.
+   • Единая компактная приветственная карточка в окне «Чат» (когда проект
+     не выбран) + первый пункт бокового меню ☰.
+   • Полноэкранное модальное окно с safe-area-отступами Android, шапкой
+     (закрытие × и прогресс «N/5»), прокручиваемым телом и закреплёнными
+     снизу кнопками «Назад / Пропустить / Далее».
+   • На каждом шаге — раскрывающийся блок «📖 Подсказка учителя».
+   • 5 шагов: AI-шлюз с честным ping(), GitHub с checkAccess() без ложного
+     409 на пустом репозитории, инициализация чистой памяти, мини-инвью идеи
+     и Паспорт проекта, финал с обязательным сохранением keyId и быстрым
+     созданием нового проекта в 2 клика на базе сохранённого ключа.
    ========================================================================= */
 
 import {
@@ -15,26 +19,28 @@ import {
   getKeyProfile,
   getActiveKeyId,
   setActiveKeyId,
-  saveProject
+  saveProject,
+  ROLE_IDS,
+  TARIFF_IDS
 } from './db.js';
 
-import { createGitHubClient } from './github.js';
-import { PROVIDER_PRESETS } from './ai.js';
+import { universalFetch } from './net.js';
+import { createGitHubClient, CLEAN_PROJECT_FILES } from './github.js';
+import { PROVIDER_PRESETS, DEFAULT_FALLBACK_MODEL } from './ai.js';
 import { switchView, setActiveProject } from './chat-ui.js';
 
 /* =========================================================================
-   1. Состояние путеводителя
+   1. Состояние Мастера
    ========================================================================= */
 
 const PLATFORM_OPTIONS = [
-  'Android APK (Capacitor)',
-  'Веб-сайт (HTML5)',
-  'PWA',
-  'Desktop (Electron)',
-  'Telegram Mini App',
-  'Игра HTML5',
-  'Другое'
+  'Android APK на Capacitor',
+  'Веб-приложение / Игра',
+  'Telegram-бот',
+  'Свой стек'
 ];
+
+const LANGUAGE_OPTIONS = ['JavaScript (ES6+)', 'TypeScript', 'Python', 'Kotlin / Java', 'HTML5 + CSS3 + JS'];
 
 const guide = {
   step: 0,
@@ -42,16 +48,22 @@ const guide = {
   baseUrl: PROVIDER_PRESETS.aitunnel.baseUrl,
   apiKey: '',
   githubToken: '',
+  roleModels: {},
+  pingResult: null,
   keyId: null,
   owner: '',
   repo: '',
   branch: 'main',
   access: null,
+  memoryInitialized: false,
+  idea: '',
   projectName: '',
   platform: PLATFORM_OPTIONS[0],
   stack: 'HTML5, CSS3, Vanilla JS ES6+, Capacitor v6',
+  language: LANGUAGE_OPTIONS[0],
   constraints: '',
-  finished: false
+  finished: false,
+  quickCreated: null
 };
 
 const STEP_COUNT = 5;
@@ -95,16 +107,37 @@ function h(tag, attrs = {}, children = []) {
 
 function field(labelText, control, hint) {
   const wrapper = h('div', { class: 'form-field' });
-  if (labelText) {
-    wrapper.appendChild(h('label', { text: labelText }));
-  }
+  if (labelText) wrapper.appendChild(h('label', { text: labelText }));
   wrapper.appendChild(control);
   if (hint) wrapper.appendChild(h('div', { class: 'form-hint', text: hint }));
   return wrapper;
 }
 
+/** Раскрывающийся блок «📖 Подсказка учителя» (native <details>). */
+function teacherHint(text) {
+  const details = h('details', {
+    class: 'spoiler',
+    style: 'border:1px dashed var(--border-2);border-radius:12px;margin:6px 0;'
+  });
+  details.appendChild(
+    h('summary', {
+      class: 'spoiler-toggle',
+      style: 'cursor:pointer;padding:8px 10px;color:var(--text-2);font-size:12.5px;list-style:none;',
+      text: '📖 Подсказка учителя: где взять и как это работает'
+    })
+  );
+  details.appendChild(
+    h('div', {
+      class: 'spoiler-content',
+      style: 'display:block;padding:4px 10px 10px;',
+      text
+    })
+  );
+  return details;
+}
+
 /* =========================================================================
-   3. Открытие и сброс
+   3. Открытие / сброс
    ========================================================================= */
 
 export function openGuide() {
@@ -125,20 +158,26 @@ export function resetGuideState() {
   guide.baseUrl = PROVIDER_PRESETS.aitunnel.baseUrl;
   guide.apiKey = '';
   guide.githubToken = '';
+  guide.roleModels = {};
+  guide.pingResult = null;
   guide.keyId = null;
   guide.owner = '';
   guide.repo = '';
   guide.branch = 'main';
   guide.access = null;
+  guide.memoryInitialized = false;
+  guide.idea = '';
   guide.projectName = '';
   guide.platform = PLATFORM_OPTIONS[0];
   guide.stack = 'HTML5, CSS3, Vanilla JS ES6+, Capacitor v6';
+  guide.language = LANGUAGE_OPTIONS[0];
   guide.constraints = '';
   guide.finished = false;
+  guide.quickCreated = null;
 }
 
 /* =========================================================================
-   4. Рендер текущего шага
+   4. Каркас шага: прогресс, тело, закреплённые кнопки
    ========================================================================= */
 
 function renderGuideStep() {
@@ -147,35 +186,30 @@ function renderGuideStep() {
 
   body.innerHTML = '';
 
-  // Индикатор шага
-  const indicator = h('div', {
-    class: 'form-hint',
-    text: `Шаг ${guide.step + 1} из ${STEP_COUNT}`
-  });
-  body.appendChild(indicator);
-
-  switch (guide.step) {
-    case 0:
-      body.appendChild(buildWelcomeStep());
-      break;
-    case 1:
-      body.appendChild(buildKeyStep());
-      break;
-    case 2:
-      body.appendChild(buildGitHubStep());
-      break;
-    case 3:
-      body.appendChild(buildPassportStep());
-      break;
-    case 4:
-      body.appendChild(buildFinishStep());
-      break;
-    default:
-      break;
+  // Прогресс в шапке модального окна
+  const title = document.getElementById('guide-modal-title');
+  if (title) {
+    title.textContent = `🚀 Мастер-путеводитель · ${guide.step + 1}/${STEP_COUNT}`;
   }
 
-  // Навигация
-  const nav = h('div', { class: 'paste-area-row', style: 'margin-top:12px;' });
+  const stepContent = h('div', { class: 'v-form' });
+
+  switch (guide.step) {
+    case 0: stepContent.appendChild(buildGatewayStep()); break;
+    case 1: stepContent.appendChild(buildGitHubStep()); break;
+    case 2: stepContent.appendChild(buildMemoryStep()); break;
+    case 3: stepContent.appendChild(buildPassportStep()); break;
+    case 4: stepContent.appendChild(buildFinishStep()); break;
+    default: break;
+  }
+
+  body.appendChild(stepContent);
+
+  // Закреплённые снизу кнопки (sticky поверх прокручиваемого тела)
+  const nav = h('div', {
+    class: 'input-actions',
+    style: 'position:sticky;bottom:0;background:#10131B;border-top:1px solid var(--border-1);padding:8px 0 calc(4px + env(safe-area-inset-bottom, 0px));margin-top:10px;'
+  });
 
   if (guide.step > 0) {
     nav.appendChild(
@@ -191,11 +225,26 @@ function renderGuideStep() {
     );
   }
 
+  nav.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      text: 'Пропустить →',
+      onclick: () => {
+        if (guide.step < STEP_COUNT - 1) {
+          guide.step += 1;
+          renderGuideStep();
+        }
+      }
+    })
+  );
+
   if (guide.step < STEP_COUNT - 1) {
     nav.appendChild(
       h('button', {
         type: 'button',
         class: 'btn btn-primary',
+        style: 'margin-left:auto;',
         text: 'Далее →',
         onclick: handleNext
       })
@@ -207,60 +256,18 @@ function renderGuideStep() {
 }
 
 /* =========================================================================
-   5. Шаг 1: Приветствие
+   5. Шаг 1: AI-шлюз + честный ping()
    ========================================================================= */
 
-function buildWelcomeStep() {
+function buildGatewayStep() {
   const block = h('div', { class: 'v-form' });
 
-  const card = h('div', { class: 'welcome-card', style: 'margin:12px auto;max-width:420px;' });
-  card.appendChild(h('div', { class: 'welcome-emoji', text: '🔨' }));
-  card.appendChild(h('h2', { class: 'welcome-title', text: 'Добро пожаловать в MindForge' }));
-  card.appendChild(
-    h('p', {
-      class: 'welcome-text',
-      text: 'Автономная мобильная студия разработки на смартфоне: 4 изолированных специалиста (Теоретик, Техник, Доктор и Прямый чат), GitHub-коммиты прямо из чата и полный контроль бюджета токенов.'
-    })
-  );
-  block.appendChild(card);
+  block.appendChild(h('h3', { class: 'settings-title', text: '🔐 Шаг 1. AI-шлюз и профиль ключа' }));
 
   block.appendChild(
-    h('p', {
-      class: 'form-hint',
-      text: 'Путеводитель за 5 шагов настроит: профиль ключа AI-шлюза, репозиторий GitHub, Паспорт проекта (платформа, стек, ограничения) и сохранит проект с привязкой ключа.'
-    })
-  );
-
-  const restartRow = h('div', { class: 'paste-area-row' });
-  restartRow.appendChild(
-    h('button', {
-      type: 'button',
-      class: 'btn btn-ghost btn-mini',
-      text: '🔄 Начать сначала',
-      onclick: () => {
-        resetGuideState();
-        renderGuideStep();
-      }
-    })
-  );
-  block.appendChild(restartRow);
-
-  return block;
-}
-
-/* =========================================================================
-   6. Шаг 2: Профиль ключа
-   ========================================================================= */
-
-function buildKeyStep() {
-  const block = h('div', { class: 'v-form' });
-
-  block.appendChild(h('h3', { class: 'settings-title', text: '🔐 Профиль ключа и AI-шлюз' }));
-  block.appendChild(
-    h('p', {
-      class: 'form-hint',
-      text: 'Один ключ используется для множества проектов. Выберите шаблон площадки — Base URL подставится автоматически.'
-    })
+    teacherHint(
+      'AI-шлюз — это «перевалочный пункт» между MindForge и нейросетью. Выберите площадку (например, AITUNNEL — цены в рублях). Base URL — адрес шлюза, он подставится сам и остаётся разблокированным для ручной правки. API-ключ выдаёт сама площадка в личном кабинете. Кнопка «🔊 Ping» честно проверяет связь: она показывает реальный ответ сервера, а не «всё хорошо» из воздуха.'
+    )
   );
 
   // Шаблоны площадок
@@ -280,7 +287,7 @@ function buildKeyStep() {
   }
   block.appendChild(presetRow);
 
-  // Base URL
+  // Base URL — разблокированный для ручного ввода
   const baseUrlInput = h('input', {
     type: 'url',
     value: guide.baseUrl,
@@ -289,33 +296,112 @@ function buildKeyStep() {
   baseUrlInput.addEventListener('input', () => {
     guide.baseUrl = baseUrlInput.value.trim();
   });
-  block.appendChild(field('Base URL AI-шлюза', baseUrlInput));
+  block.appendChild(field('Base URL (разблокирован — можно править вручную)', baseUrlInput));
 
   // API-ключ
-  const apiKeyInput = h('input', {
-    type: 'password',
-    value: guide.apiKey,
-    placeholder: 'sk-... или ключ площадки'
-  });
+  const apiKeyInput = h('input', { type: 'password', value: guide.apiKey, placeholder: 'sk-... или ключ площадки' });
   apiKeyInput.addEventListener('input', () => {
     guide.apiKey = apiKeyInput.value.trim();
   });
-  block.appendChild(field('API-ключ', apiKeyInput));
+  block.appendChild(field('API-ключ шлюза', apiKeyInput));
+
+  // Честный ping
+  const pingRow = h('div', { class: 'paste-area-row' });
+  const pingResult = h('div', {
+    class: 'form-hint',
+    text: guide.pingResult
+      ? (guide.pingResult.ok
+        ? `✅ Сервер ответил: ${guide.pingResult.detail}`
+        : `❌ ${guide.pingResult.detail}`)
+      : 'Связь с шлюзом пока не проверена.'
+  });
+
+  pingRow.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary',
+      text: '🔊 Ping',
+      onclick: async () => {
+        if (!guide.baseUrl) {
+          toast('Сначала укажите Base URL', 'warning');
+          return;
+        }
+        pingResult.textContent = '⏳ Проверяем связь с шлюзом…';
+
+        const headers = guide.apiKey ? { Authorization: `Bearer ${guide.apiKey}` } : {};
+        const url = guide.baseUrl.replace(/\/+$/, '') + '/models';
+
+        try {
+          const response = await universalFetch(url, {
+            method: 'GET',
+            headers,
+            timeout: 15000,
+            retries: 0
+          });
+
+          if (response.ok) {
+            const models = Array.isArray(response.data && response.data.data)
+              ? response.data.data
+              : [];
+            const detail = models.length
+              ? `HTTP ${response.status}, доступно моделей: ${models.length}`
+              : `HTTP ${response.status} — шлюз отвечает`;
+            guide.pingResult = { ok: true, detail };
+            toast('Связь с AI-шлюзом подтверждена ✓', 'success');
+          } else {
+            guide.pingResult = {
+              ok: false,
+              detail: `HTTP ${response.status}: ${typeof response.data === 'string' ? response.data.slice(0, 200) : JSON.stringify(response.data).slice(0, 200)}`
+            };
+            toast('Шлюз ответил ошибкой — проверьте URL и ключ', 'error', 5000);
+          }
+        } catch (error) {
+          guide.pingResult = { ok: false, detail: error.message };
+          toast(`Ping не удался: ${error.message}`, 'error', 5000);
+        }
+
+        renderGuideStep();
+      }
+    })
+  );
+  pingRow.appendChild(pingResult);
+  block.appendChild(pingRow);
+
+  // Ручные модели для 5 ролей: пустые строки → deepseek-v4.1-flash-1017
+  block.appendChild(h('h4', { class: 'role-title', text: '🎯 Модели для ролей (ручной ввод)' }));
+  block.appendChild(
+    h('p', {
+      class: 'form-hint',
+      text: `Оставьте поля пустыми — при сохранении автоматически подставится ${DEFAULT_FALLBACK_MODEL} (без ошибок и «ругани»).`
+    })
+  );
+
+  for (const role of ROLE_IDS) {
+    const input = h('input', {
+      type: 'text',
+      value: guide.roleModels[role] || '',
+      placeholder: DEFAULT_FALLBACK_MODEL
+    });
+    input.addEventListener('input', () => {
+      guide.roleModels[role] = input.value.trim();
+    });
+    block.appendChild(field(`Модель для роли «${role}»`, input));
+  }
 
   // GitHub-токен
   const githubInput = h('input', {
     type: 'password',
     value: guide.githubToken,
-    placeholder: 'ghp_... или github_pat_... (нужен для коммитов)'
+    placeholder: 'ghp_... или github_pat_...'
   });
   githubInput.addEventListener('input', () => {
     guide.githubToken = githubInput.value.trim();
   });
   block.appendChild(
     field(
-      'GitHub-токен',
+      'GitHub-токен (нужен на следующем шаге)',
       githubInput,
-      'Токен с правами repo и workflow — для коммитов файлов и чтения логов сборок.'
+      'Токен создаётся на github.com → Settings → Developer settings → Personal access tokens с правами repo и workflow.'
     )
   );
 
@@ -334,13 +420,25 @@ async function saveKeyStep() {
 
   const presetLabel = (PROVIDER_PRESETS[guide.preset] || PROVIDER_PRESETS.custom).label;
 
+  // Автоподстановка fallback-модели для пустых строк (без ругани)
+  const roles = {};
+  for (const role of ROLE_IDS) {
+    roles[role] = {
+      modelId: (guide.roleModels[role] || '').trim() || DEFAULT_FALLBACK_MODEL,
+      baseUrl: '',
+      apiKey: '',
+      systemRole: ''
+    };
+  }
+
   try {
     const payload = {
       name: `Профиль ${presetLabel}`,
       preset: guide.preset,
       baseUrl: guide.baseUrl,
       apiKey: guide.apiKey,
-      githubToken: guide.githubToken
+      githubToken: guide.githubToken,
+      roles
     };
 
     if (guide.keyId) {
@@ -351,81 +449,115 @@ async function saveKeyStep() {
     }
 
     setActiveKeyId(guide.keyId);
-    toast('Профиль ключа сохранён', 'success');
+    toast('Профиль ключа сохранён ✓', 'success');
     return true;
   } catch (error) {
-    toast(`Не удалось сохранить профиль ключа: ${error.message}`, 'error');
+    toast(`Не удалось сохранить профиль ключа: ${error.message}`, 'error', 6000);
     return false;
   }
 }
 
 /* =========================================================================
-   7. Шаг 3: Подключение GitHub
+   6. Шаг 2: Подключение GitHub + честная checkAccess()
    ========================================================================= */
 
 function buildGitHubStep() {
   const block = h('div', { class: 'v-form' });
 
-  block.appendChild(h('h3', { class: 'settings-title', text: '🐙 Подключение репозитория GitHub' }));
+  block.appendChild(h('h3', { class: 'settings-title', text: '🐙 Шаг 2. Подключение репозитория GitHub' }));
+
   block.appendChild(
-    h('p', {
-      class: 'form-hint',
-      text: 'Укажите существующий репозиторий (пустой или с кодом). Проверка доступа честно подтвердит право записи, включая случай пустого репозитория.'
-    })
+    teacherHint(
+      'GitHub — дом вашего кода. В поле Owner введите имя пользователя или организации (например, ivanov), в Repo — имя репозитория (например, mind-forge). Токен должен иметь права repo (чтение и запись кода) и workflow (запуск сборок). Кнопка «🔍 Проверить доступ» честно подтверждает право записи: пустой репозиторий — это нормально, проверка не покажет ложную ошибку 409, а предложит начать с чистого листа.'
+    )
   );
 
-  const ownerInput = h('input', {
-    type: 'text',
-    value: guide.owner,
-    placeholder: 'имя-пользователя или организация'
-  });
+  const ownerInput = h('input', { type: 'text', value: guide.owner, placeholder: 'имя-пользователя или организация' });
   ownerInput.addEventListener('input', () => {
     guide.owner = ownerInput.value.trim();
     guide.access = null;
   });
 
-  const repoInput = h('input', {
-    type: 'text',
-    value: guide.repo,
-    placeholder: 'имя-репозитория'
-  });
+  const repoInput = h('input', { type: 'text', value: guide.repo, placeholder: 'имя-репозитория' });
   repoInput.addEventListener('input', () => {
     guide.repo = repoInput.value.trim();
     guide.access = null;
   });
 
-  const branchInput = h('input', {
-    type: 'text',
-    value: guide.branch,
-    placeholder: 'main'
-  });
+  const branchInput = h('input', { type: 'text', value: guide.branch, placeholder: 'main' });
   branchInput.addEventListener('input', () => {
     guide.branch = branchInput.value.trim() || 'main';
   });
 
-  block.appendChild(field('Владелец (owner)', ownerInput));
-  block.appendChild(field('Репозиторий (repo)', repoInput));
+  block.appendChild(field('Owner (владелец репозитория)', ownerInput));
+  block.appendChild(field('Repo (имя репозитория)', repoInput));
   block.appendChild(field('Ветка', branchInput));
 
   // Проверка доступа
   const checkRow = h('div', { class: 'paste-area-row' });
-  const checkBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-secondary',
-    text: '🔍 Проверить доступ',
-    onclick: checkGitHubAccess
-  });
-  checkRow.appendChild(checkBtn);
-  block.appendChild(checkRow);
 
-  // Результат проверки
-  const resultBox = h('div', { class: 'form-hint', id: 'guide-access-result' });
-  if (guide.access) {
-    resultBox.textContent = formatAccessResult(guide.access);
-  } else {
-    resultBox.textContent = 'Доступ пока не проверен.';
-  }
-  block.appendChild(resultBox);
+  const resultBox = h('div', {
+    class: 'form-hint',
+    text: guide.access ? formatAccessResult(guide.access) : 'Доступ пока не проверен.'
+  });
+
+  checkRow.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary',
+      text: '🔍 Проверить доступ',
+      onclick: async () => {
+        if (!guide.owner || !guide.repo) {
+          toast('Сначала заполните Owner и Repo', 'warning');
+          return;
+        }
+
+        let token = guide.githubToken;
+        if (!token && guide.keyId) {
+          try {
+            const profile = await getKeyProfile(guide.keyId);
+            token = profile && profile.githubToken;
+          } catch {
+            token = null;
+          }
+        }
+
+        if (!token) {
+          toast('Нет GitHub-токена — вернитесь на шаг 1 и укажите токен', 'warning', 5000);
+          guide.step = 0;
+          renderGuideStep();
+          return;
+        }
+
+        resultBox.textContent = '⏳ Проверяем доступ…';
+
+        try {
+          const client = createGitHubClient({
+            token,
+            owner: guide.owner,
+            repo: guide.repo,
+            branch: guide.branch
+          });
+
+          guide.access = await client.checkAccess();
+          resultBox.textContent = formatAccessResult(guide.access);
+
+          if (guide.access.ok) {
+            toast('Доступ к репозиторию подтверждён ✓', 'success');
+          } else {
+            toast('Доступ не подтверждён — проверьте токен и имя репозитория', 'error', 5000);
+          }
+        } catch (error) {
+          guide.access = { ok: false, reason: error.message };
+          resultBox.textContent = formatAccessResult(guide.access);
+          toast(`Ошибка проверки: ${error.message}`, 'error', 5000);
+        }
+      }
+    })
+  );
+
+  checkRow.appendChild(resultBox);
+  block.appendChild(checkRow);
 
   return block;
 }
@@ -433,87 +565,129 @@ function buildGitHubStep() {
 function formatAccessResult(access) {
   if (!access) return 'Доступ пока не проверен.';
   if (access.ok) {
-    return `✅ ${access.reason}${access.isEmpty ? ' (пустой репозиторий — первый коммит создаст файлы)' : ''}`;
+    return `✅ ${access.reason}${access.isEmpty ? ' (пустой репозиторий — это нормально, первый коммит создаст файлы)' : ''}`;
   }
   return `❌ ${access.reason}`;
 }
 
-async function checkGitHubAccess() {
-  if (!guide.owner || !guide.repo) {
-    toast('Сначала заполните owner и repo', 'warning');
-    return;
-  }
+/* =========================================================================
+   7. Шаг 3: Инициализация чистой памяти
+   ========================================================================= */
 
-  let token = guide.githubToken;
-  if (!token && guide.keyId) {
-    try {
-      const profile = await getKeyProfile(guide.keyId);
-      token = profile && profile.githubToken;
-    } catch {
-      token = null;
+function buildMemoryStep() {
+  const block = h('div', { class: 'v-form' });
+
+  block.appendChild(h('h3', { class: 'settings-title', text: '🧠 Шаг 3. Инициализация чистой памяти' }));
+
+  block.appendChild(
+    teacherHint(
+      'Память проекта — три файла, которые «помнят» всё о проекте между сессиями: ARCHITECTURE.md (устройство проекта и карта файлов), DEVLOG.md (журнал решений) и .ai-rules.md (правила для ИИ). Благодаря им Умы студии всегда знают контекст. Кнопка ниже создаст эти файлы в репозитории одним коммитом — с чистого листа.'
+    )
+  );
+
+  const statusBox = h('div', {
+    class: 'form-hint',
+    text: guide.memoryInitialized
+      ? '✅ Память инициализирована: ARCHITECTURE.md, DEVLOG.md, .ai-rules.md созданы в репозитории.'
+      : 'Файлы памяти пока не созданы.'
+  });
+
+  const initBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary',
+    text: '🧹 Инициализировать чистую память',
+    onclick: async () => {
+      if (!guide.owner || !guide.repo) {
+        toast('Сначала укажите репозиторий на шаге 2', 'warning');
+        guide.step = 1;
+        renderGuideStep();
+        return;
+      }
+
+      let token = guide.githubToken;
+      if (!token && guide.keyId) {
+        try {
+          const profile = await getKeyProfile(guide.keyId);
+          token = profile && profile.githubToken;
+        } catch {
+          token = null;
+        }
+      }
+      if (!token) {
+        toast('Нет GitHub-токена — вернитесь на шаг 1', 'warning');
+        return;
+      }
+
+      initBtn.disabled = true;
+      try {
+        const client = createGitHubClient({
+          token,
+          owner: guide.owner,
+          repo: guide.repo,
+          branch: guide.branch
+        });
+
+        await client.commitEntries(
+          Object.entries(CLEAN_PROJECT_FILES).map(([path, content]) => ({ path, content })),
+          'MindForge: инициализация чистой памяти проекта'
+        );
+
+        guide.memoryInitialized = true;
+        statusBox.textContent = '✅ Память инициализирована: ARCHITECTURE.md, DEVLOG.md, .ai-rules.md созданы в репозитории.';
+        toast('Память проекта инициализирована ✓', 'success');
+        initBtn.disabled = false;
+      } catch (error) {
+        toast(`Не удалось инициализировать память: ${error.message}`, 'error', 6000);
+        initBtn.disabled = false;
+      }
     }
-  }
+  });
 
-  if (!token) {
-    toast('Нет GitHub-токена — заполните его на шаге профиля ключа', 'warning');
-    guide.step = 1;
-    renderGuideStep();
-    return;
-  }
+  block.appendChild(statusBox);
+  block.appendChild(initBtn);
+  block.appendChild(
+    h('p', {
+      class: 'form-hint',
+      text: 'Можно пропустить — память инициализируется автоматически при первой записи или на вкладке «Файлы».'
+    })
+  );
 
-  const resultBox = document.getElementById('guide-access-result');
-  if (resultBox) resultBox.textContent = '⏳ Проверяем доступ…';
-
-  try {
-    const client = createGitHubClient({
-      token,
-      owner: guide.owner,
-      repo: guide.repo,
-      branch: guide.branch
-    });
-
-    guide.access = await client.checkAccess();
-    const box = document.getElementById('guide-access-result');
-    if (box) box.textContent = formatAccessResult(guide.access);
-
-    if (guide.access.ok) {
-      toast('Доступ к репозиторию подтверждён', 'success');
-    } else {
-      toast('Доступ не подтверждён — проверьте токен и имя репозитория', 'error', 5000);
-    }
-  } catch (error) {
-    guide.access = { ok: false, reason: error.message };
-    const box = document.getElementById('guide-access-result');
-    if (box) box.textContent = formatAccessResult(guide.access);
-    toast(`Ошибка проверки: ${error.message}`, 'error');
-  }
+  return block;
 }
 
 /* =========================================================================
-   8. Шаг 4: Паспорт проекта
+   8. Шаг 4: Мини-интервью идеи + Паспорт проекта
    ========================================================================= */
 
 function buildPassportStep() {
   const block = h('div', { class: 'v-form' });
 
-  block.appendChild(h('h3', { class: 'settings-title', text: '🧾 Паспорт проекта' }));
+  block.appendChild(h('h3', { class: 'settings-title', text: '💡 Шаг 4. Идея и Паспорт проекта' }));
+
   block.appendChild(
-    h('p', {
-      class: 'form-hint',
-      text: 'Паспорт передаётся каждому специалисту в системный промпт — Теоретик и Техник всегда будут знать целевую платформу и ограничения.'
-    })
+    teacherHint(
+      'Паспорт проекта — это «технический паспорт», который получает каждый Ум студии перед работой. Платформа (например, Android APK на Capacitor) говорит Технику, под что писать код и какие особенности учитывать (safe-area-отступы, сборка APK). Ключевое ограничение — например, «только Vanilla JS без фреймворков» — не позволит Уму предложить запретную технологию. Всё это можно поменять в любой момент на вкладке «Проекты».'
+    )
   );
 
-  const nameInput = h('input', {
-    type: 'text',
-    value: guide.projectName,
-    placeholder: 'Название проекта'
+  // Мини-интервью
+  const ideaArea = h('textarea', {
+    rows: 3,
+    placeholder: 'Опишите идею в двух словах: что делаем, для кого, чем полезно…'
   });
+  ideaArea.value = guide.idea;
+  ideaArea.addEventListener('input', () => {
+    guide.idea = ideaArea.value.trim();
+  });
+  block.appendChild(field('💬 Ваша идея (мини-интервью)', ideaArea));
+
+  const nameInput = h('input', { type: 'text', value: guide.projectName, placeholder: 'Название проекта' });
   nameInput.addEventListener('input', () => {
     guide.projectName = nameInput.value.trim();
   });
   block.appendChild(field('Название проекта', nameInput));
 
+  // Платформа
   const platformSelect = h('select');
   for (const option of PLATFORM_OPTIONS) {
     const opt = h('option', { value: option, text: option });
@@ -523,20 +697,29 @@ function buildPassportStep() {
   platformSelect.addEventListener('change', () => {
     guide.platform = platformSelect.value;
   });
-  block.appendChild(field('Платформа', platformSelect));
+  block.appendChild(field('Целевая платформа', platformSelect, 'Теоретик и Техник всегда будут знать, под какую платформу проектировать и писать код.'));
 
-  const stackInput = h('input', {
-    type: 'text',
-    value: guide.stack
-  });
+  const stackInput = h('input', { type: 'text', value: guide.stack });
   stackInput.addEventListener('input', () => {
     guide.stack = stackInput.value.trim();
   });
   block.appendChild(field('Стек технологий', stackInput));
 
+  // Язык
+  const languageSelect = h('select');
+  for (const option of LANGUAGE_OPTIONS) {
+    const opt = h('option', { value: option, text: option });
+    if (option === guide.language) opt.selected = true;
+    languageSelect.appendChild(opt);
+  }
+  languageSelect.addEventListener('change', () => {
+    guide.language = languageSelect.value;
+  });
+  block.appendChild(field('Язык разработки', languageSelect));
+
   const constraintsArea = h('textarea', {
-    rows: 3,
-    placeholder: 'Например: только Vanilla JS без фреймворков; минимизация веса APK; офлайн-работа'
+    rows: 2,
+    placeholder: 'Например: только Vanilla JS без фреймворков; офлайн-работа; минимизация веса APK'
   });
   constraintsArea.value = guide.constraints;
   constraintsArea.addEventListener('input', () => {
@@ -548,30 +731,32 @@ function buildPassportStep() {
 }
 
 /* =========================================================================
-   9. Шаг 5: Финал и сохранение
+   9. Шаг 5: Финальная сводка, сохранение keyId и быстрый новый проект
    ========================================================================= */
 
 function buildFinishStep() {
   const block = h('div', { class: 'v-form' });
 
-  block.appendChild(h('h3', { class: 'settings-title', text: '✅ Всё готово к сохранению' }));
+  block.appendChild(h('h3', { class: 'settings-title', text: '✅ Шаг 5. Финальная сводка и создание проекта' }));
+
   block.appendChild(
-    h('p', {
-      class: 'form-hint',
-      text: 'Проверьте данные. keyId профиля ключа будет обязательно привязан к проекту — все 4 комнаты сразу получат доступ к настроенному шлюзу.'
-    })
+    teacherHint(
+      'Проверьте данные. При нажатии «Создать проект» профиль ключа (keyId) обязательно привязывается к проекту и сохраняется в памяти приложения — токен и настройки шлюза никогда не «слетят» после завершения Мастера. А чтобы создать следующий проект, уже не нужно проходить Мастер заново: на этом шаге и на вкладке «Проекты» работает быстрое создание в 2 клика на базе сохранённого ключа.'
+    )
   );
 
   const summary = h('div', { class: 'file-card' });
 
   const rows = [
-    ['Профиль ключа', guide.keyId ? 'привязан ✓' : 'НЕ привязан — вернитесь на шаг 2'],
+    ['Профиль ключа', guide.keyId ? 'привязан ✓ (сохранится вместе с проектом)' : 'НЕ привязан — вернитесь на шаг 1'],
     ['AI-шлюз', guide.baseUrl],
     ['Репозиторий', `${guide.owner || '—'}/${guide.repo || '—'} (${guide.branch})`],
     ['Доступ', guide.access ? (guide.access.ok ? 'подтверждён ✓' : 'не подтверждён') : 'не проверялся'],
+    ['Память', guide.memoryInitialized ? 'инициализирована ✓' : 'будет создана при первом коммите'],
     ['Проект', guide.projectName || '—'],
     ['Платформа', guide.platform],
     ['Стек', guide.stack],
+    ['Язык', guide.language],
     ['Ключевое ограничение', guide.constraints || '—']
   ];
 
@@ -584,41 +769,103 @@ function buildFinishStep() {
 
   block.appendChild(summary);
 
-  const saveBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary',
-    style: 'min-height:46px;font-size:15px;',
-    text: '✅ Сохранить проект и начать работу',
-    onclick: finishGuide
-  });
+  // Основная кнопка создания проекта
+  block.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      style: 'min-height:46px;font-size:15px;',
+      text: '✅ Создать проект и начать работу',
+      onclick: finishGuide
+    })
+  );
 
-  block.appendChild(saveBtn);
+  // Быстрое создание нового проекта в 2 клика на базе сохранённого ключа
+  block.appendChild(h('h4', { class: 'role-title', text: '⚡ Быстрый новый проект (2 клика, тот же ключ)' }));
+
+  const quickName = h('input', { type: 'text', placeholder: 'Название нового проекта' });
+  const quickRepo = h('input', { type: 'text', placeholder: 'owner/repo нового репозитория' });
+
+  const quickRow = h('div', { class: 'paste-area-row' });
+  quickRow.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary',
+      text: '＋ Быстро создать проект',
+      onclick: async () => {
+        if (!guide.keyId) {
+          toast('Сначала создайте первый проект (шаг 1 — ключ обязателен)', 'warning');
+          return;
+        }
+        if (!quickName.value.trim() || !quickRepo.value.trim()) {
+          toast('Заполните название и owner/repo', 'warning');
+          return;
+        }
+
+        const [owner, repo] = quickRepo.value.trim().split('/');
+
+        try {
+          const project = await saveProject({
+            name: quickName.value.trim(),
+            owner: (owner || '').trim(),
+            repo: (repo || '').trim(),
+            branch: 'main',
+            keyId: guide.keyId,
+            passport: {
+              platform: guide.platform,
+              stack: guide.stack,
+              constraints: guide.constraints
+            }
+          });
+
+          guide.quickCreated = project;
+          toast(`Проект «${project.name}» создан в 2 клика ✓`, 'success');
+          quickName.value = '';
+          quickRepo.value = '';
+        } catch (error) {
+          toast(`Не удалось создать проект: ${error.message}`, 'error');
+        }
+      }
+    })
+  );
+
+  block.appendChild(field('Название', quickName));
+  block.appendChild(field('owner/repo', quickRepo));
+  block.appendChild(quickRow);
+
   return block;
 }
 
 async function finishGuide() {
   // Обязательное сохранение keyId на финальном шаге
   if (!guide.keyId) {
-    toast('Сохраните профиль ключа (шаг 2) — keyId обязателен', 'warning', 5000);
-    guide.step = 1;
+    toast('Сохраните профиль ключа (шаг 1) — keyId обязателен для проекта', 'warning', 5000);
+    guide.step = 0;
     renderGuideStep();
     return;
   }
 
   if (!guide.owner || !guide.repo) {
-    toast('Укажите репозиторий GitHub (шаг 3)', 'warning', 5000);
-    guide.step = 2;
+    toast('Укажите репозиторий GitHub (шаг 2)', 'warning', 5000);
+    guide.step = 1;
+    renderGuideStep();
+    return;
+  }
+
+  if (!guide.projectName) {
+    toast('Укажите название проекта (шаг 4)', 'warning', 5000);
+    guide.step = 3;
     renderGuideStep();
     return;
   }
 
   try {
     const project = await saveProject({
-      name: guide.projectName || `${guide.owner}/${guide.repo}`,
+      name: guide.projectName,
       owner: guide.owner,
       repo: guide.repo,
       branch: guide.branch,
-      keyId: guide.keyId,
+      keyId: guide.keyId, // обязательная привязка — токен никогда не слетает
       passport: {
         platform: guide.platform,
         stack: guide.stack,
@@ -633,40 +880,40 @@ async function finishGuide() {
     if (modal) modal.hidden = true;
 
     switchView('chat');
-    toast(`Проект «${project.name}» создан — добро пожаловать в MindForge!`, 'success', 5000);
+    toast(`Проект «${project.name}» создан — добро пожаловать в MindForge! 🔨`, 'success', 5000);
   } catch (error) {
     toast(`Не удалось сохранить проект: ${error.message}`, 'error', 6000);
   }
 }
 
 /* =========================================================================
-   10. Обработчик «Далее»
+   10. Обработчик «Далее» (с проверками)
    ========================================================================= */
 
 async function handleNext() {
   switch (guide.step) {
-    case 0:
-      guide.step = 1;
-      renderGuideStep();
-      break;
-
-    case 1: {
+    case 0: {
       const saved = await saveKeyStep();
       if (saved) {
-        guide.step = 2;
+        guide.step = 1;
         renderGuideStep();
       }
       break;
     }
 
-    case 2:
+    case 1:
       if (!guide.owner || !guide.repo) {
-        toast('Заполните owner и repo', 'warning');
+        toast('Заполните Owner и Repo', 'warning');
         return;
       }
       if (!guide.access) {
         toast('Рекомендуем нажать «🔍 Проверить доступ» перед продолжением', 'info', 4000);
       }
+      guide.step = 2;
+      renderGuideStep();
+      break;
+
+    case 2:
       guide.step = 3;
       renderGuideStep();
       break;
@@ -686,7 +933,7 @@ async function handleNext() {
 }
 
 /* =========================================================================
-   11. Инициализация
+   11. Инициализация слушателей
    ========================================================================= */
 
 let onboardingInitialized = false;
@@ -703,27 +950,12 @@ export function initOnboarding() {
     });
   }
 
-  // Кнопка «🚀 Запустить Мастер-путеводитель» на приветственной карточке
-  // (карточка пересоздаётся движком чата, поэтому слушаем делегированием)
+  // Кнопка 🚀 на приветственной карточке (карточка пересоздаётся движком
+  // чата, поэтому слушаем делегированием на документе)
   document.addEventListener('click', (event) => {
-    const target = event.target.closest ? event.target.closest('#btn-start-guide') : null;
-    if (target) {
-      openGuide();
-    }
-  });
-
-  // При первом запуске без проектов мягко подсказываем путеводитель
-  setTimeout(() => {
-    const chat = window.MindForge && window.MindForge.__chatGetState
-      ? window.MindForge.__chatGetState()
+    const target = event.target && event.target.closest
+      ? event.target.closest('#btn-start-guide')
       : null;
-    if (chat && !chat.activeProjectId) {
-      // Не открываем автоматически — только мягкий тост, чтобы не раздражать
-      window.MindForge.showToast(
-        'Добро пожаловать! Нажмите 🚀 на приветственной карточке, чтобы настроить студию',
-        'info',
-        5000
-      );
-    }
-  }, 1500);
+    if (target) openGuide();
+  });
 }
