@@ -1,19 +1,14 @@
 /* =========================================================================
    chat-ui.js — единый движок чатов MindForge для всех 4 комнат
    -------------------------------------------------------------------------
-   • Единый рендер для 4 специалистов (Теоретик, Техник, Доктор, Прямой)
-     с панелью улик Доктора «📥 Вытянуть полный лог падения из GitHub»
-     и «📋 Вставить ошибку с экрана APK».
-   • Сворачивание длинных сообщений (>N слов); умные кнопки «➔ В ввод
-     Технику», «📝 Записать в память (.md)», «🔄 Повторить».
-   • Карточки предпросмотра файлов: компактный дифф ± (computeLineDiff),
-     валидация синтаксиса, Secret Guard, кнопки «▶ Запустить здесь (Превью)»
-     (до коммита) и «🚀 Запушить в GitHub» с pre-commit проверкой связей.
-   • Мобильная эргономика: Enter — перенос строки (отправка по кнопке или
-     Ctrl+Enter), автосохранение черновика, visualViewport, корзина контекста,
-     датчик перегруза, «Стоп», «В очередь (офлайн)» и переключатель main/dev.
-   • crash_slot сохраняется на лету через ai.js (projectId передаётся в runChat);
-     «⚡ Дописать с места обрыва»; кольцо чекпоинтов перед каждым пушем.
+   • 4 изолированные комнаты (Теоретик, Техник, Доктор, Прямой) с панелью
+     улик Доктора и сворачиванием длинных сообщений (>N слов).
+   • Умные кнопки: «➔ В ввод Технику», «📝 Записать в память», «🔄 Повторить».
+   • Карточка файлов: вкладки «📄 Все файлы» / «± Только изменения»,
+     валидация, Secret Guard, «▶ Запустить здесь (Превью)», «🚀 Запушить
+     в GitHub» и «⏪ Rollback» после успешного коммита.
+   • Эргономика: Enter — перенос строки, корзина контекста с весом,
+     датчик перегруза, ветки main/dev, офлайн-очередь, «Стоп», «Дописать».
    ========================================================================= */
 
 import {
@@ -33,12 +28,12 @@ import {
   getStreamDraft,
   clearStreamDraft,
   createCheckpoint,
+  restoreCheckpoint,
   saveCrashSlot,
   clearCrashSlot,
   enqueueOfflineMessage,
   listOfflineQueue,
   removeOfflineMessage,
-  updateProject,
   ROOM_IDS
 } from './db.js';
 
@@ -80,7 +75,7 @@ import {
 import { createGitHubClient, formatFailureEvidence } from './github.js';
 
 /* =========================================================================
-   1. Внутреннее состояние движка
+   1. Состояние
    ========================================================================= */
 
 const TARIFF_BY_BUTTON = {
@@ -214,7 +209,7 @@ function notifyCommit(source) {
 }
 
 /* =========================================================================
-   3. Привязка вкладок комнат
+   3. Комнаты
    ========================================================================= */
 
 function bindTabs() {
@@ -277,7 +272,7 @@ export async function loadActiveSession() {
 }
 
 /* =========================================================================
-   4. Рендер ленты сообщений
+   4. Рендер ленты
    ========================================================================= */
 
 function renderMessages() {
@@ -467,7 +462,7 @@ function buildCodeBlock(lang, code) {
 }
 
 /* =========================================================================
-   5. Сворачивание длинных сообщений (>N слов)
+   5. Сворачивание длинных сообщений
    ========================================================================= */
 
 function applyWordCollapse(container) {
@@ -524,7 +519,7 @@ function getWordCollapseThreshold() {
 }
 
 /* =========================================================================
-   6. Умные кнопки и карточка предпросмотра файлов (дифф ±, Secret Guard)
+   6. Умные кнопки и карточка файлов с вкладками и Rollback
    ========================================================================= */
 
 function appendSmartButtons(wrap, message) {
@@ -568,6 +563,28 @@ function buildFilePreviewCard(files) {
   header.appendChild(name);
   card.appendChild(header);
 
+  // --- Вкладки: «📄 Все файлы» / «± Только изменения» ---
+  const tabsRow = document.createElement('div');
+  tabsRow.className = 'file-card-actions';
+  tabsRow.style.borderTop = '0';
+  tabsRow.style.paddingBottom = '2px';
+
+  const tabFiles = document.createElement('button');
+  tabFiles.type = 'button';
+  tabFiles.className = 'btn btn-ghost btn-mini';
+  tabFiles.textContent = `📄 Все файлы (${files.length})`;
+
+  const tabDiff = document.createElement('button');
+  tabDiff.type = 'button';
+  tabDiff.className = 'btn btn-ghost btn-mini';
+  tabDiff.textContent = '± Только изменения';
+
+  tabsRow.appendChild(tabFiles);
+  tabsRow.appendChild(tabDiff);
+  card.appendChild(tabsRow);
+
+  // Контент вкладки «Все файлы»
+  const filesView = document.createElement('div');
   const validationResult = validateFilesSyntax(files);
   const secretScan = scanFilesForSecrets(files);
   const secretPaths = new Set(secretScan.files.map((f) => f.path));
@@ -600,12 +617,36 @@ function buildFilePreviewCard(files) {
       row.appendChild(secretEl);
     }
     row.appendChild(stateEl);
-    card.appendChild(row);
+    filesView.appendChild(row);
   }
+  card.appendChild(filesView);
 
-  // Ленивый дифф ±: подгружаем старые версии файлов и вставляем изменённые строки
-  attachLazyDiffBlock(card, files);
+  // Контент вкладки «Только изменения» (заполняется лениво)
+  const diffView = document.createElement('div');
+  diffView.hidden = true;
+  const diffPlaceholder = document.createElement('div');
+  diffPlaceholder.className = 'form-hint';
+  diffPlaceholder.textContent = 'Загружаем отличия от репозитория…';
+  diffView.appendChild(diffPlaceholder);
+  card.appendChild(diffView);
 
+  const selectTab = (showDiff) => {
+    filesView.hidden = showDiff;
+    diffView.hidden = !showDiff;
+    tabFiles.classList.toggle('btn-primary', !showDiff);
+    tabDiff.classList.toggle('btn-primary', showDiff);
+    tabFiles.classList.toggle('btn-ghost', showDiff);
+    tabDiff.classList.toggle('btn-ghost', !showDiff);
+  };
+
+  tabFiles.addEventListener('click', () => selectTab(false));
+  tabDiff.addEventListener('click', () => selectTab(true));
+  selectTab(false);
+
+  // Ленивая загрузка диффа
+  loadDiffsInto(diffView, files, tabDiff);
+
+  // --- Действия: Превью / Запушить (Rollback добавляется после пуша) ---
   const actionsRow = document.createElement('div');
   actionsRow.className = 'file-card-actions';
 
@@ -631,7 +672,7 @@ function buildFilePreviewCard(files) {
   pushBtn.type = 'button';
   pushBtn.className = 'btn btn-primary btn-mini';
   pushBtn.textContent = `🚀 Запушить в GitHub (${files.length} файл(ов))`;
-  pushBtn.addEventListener('click', () => handlePushFiles(files));
+  pushBtn.addEventListener('click', () => handlePushFiles(files, card, actionsRow, pushBtn));
   actionsRow.appendChild(pushBtn);
 
   card.appendChild(actionsRow);
@@ -639,17 +680,19 @@ function buildFilePreviewCard(files) {
   return card;
 }
 
-/** Ленивая вставка блока диффа ± для файлов, уже существующих в репозитории. */
-function attachLazyDiffBlock(card, files) {
-  const diffHost = document.createElement('div');
-  diffHost.className = 'file-card-diff-host';
-  card.insertBefore(diffHost, card.lastElementChild);
-
+/** Ленивая загрузка диффа ± с репозиторием во вкладку «Только изменения». */
+function loadDiffsInto(diffView, files, tabDiff) {
   (async () => {
-    if (!state.activeProjectId || !state.activeProject) return;
+    if (!state.activeProjectId || !state.activeProject) {
+      diffView.textContent = 'Проект не выбран — дифф недоступен.';
+      return;
+    }
 
     const keyId = state.activeProject.keyId || getActiveKeyId();
-    if (!keyId) return;
+    if (!keyId) {
+      diffView.textContent = 'Нет профиля ключа — дифф недоступен.';
+      return;
+    }
 
     let profile;
     try {
@@ -657,7 +700,10 @@ function attachLazyDiffBlock(card, files) {
     } catch {
       return;
     }
-    if (!profile || !profile.githubToken) return;
+    if (!profile || !profile.githubToken) {
+      diffView.textContent = 'Нет GitHub-токена — дифф недоступен.';
+      return;
+    }
 
     const client = createGitHubClient({
       token: profile.githubToken,
@@ -676,29 +722,32 @@ function attachLazyDiffBlock(card, files) {
           diffs.push({ path: file.path, diff });
         }
       } catch {
-        /* файл новый или недоступен — диффа нет */
+        /* новый файл или недоступен — диффа нет */
       }
     }
 
-    if (!diffs.length) return;
+    diffView.innerHTML = '';
 
-    const details = document.createElement('details');
-    details.className = 'spoiler';
+    if (!diffs.length) {
+      tabDiff.textContent = '± Нет изменений';
+      diffView.appendChild(
+        Object.assign(document.createElement('div'), {
+          className: 'form-hint',
+          textContent: 'Изменений относительно репозитория нет — все файлы новые.'
+        })
+      );
+      return;
+    }
 
-    const summary = document.createElement('summary');
-    summary.className = 'spoiler-toggle';
     const totalAdd = diffs.reduce((sum, d) => sum + d.diff.additions, 0);
     const totalDel = diffs.reduce((sum, d) => sum + d.diff.deletions, 0);
-    summary.textContent = `± Дифф: +${totalAdd} / −${totalDel} строк`;
-
-    const content = document.createElement('div');
-    content.className = 'spoiler-content';
+    tabDiff.textContent = `± Только изменения (+${totalAdd}/−${totalDel})`;
 
     for (const item of diffs) {
       const label = document.createElement('div');
       label.className = 'form-hint';
       label.textContent = item.path;
-      content.appendChild(label);
+      diffView.appendChild(label);
 
       const pre = document.createElement('pre');
       for (const line of item.diff.lines) {
@@ -708,16 +757,12 @@ function attachLazyDiffBlock(card, files) {
         pre.appendChild(span);
         pre.appendChild(document.createTextNode('\n'));
       }
-      content.appendChild(pre);
+      diffView.appendChild(pre);
     }
-
-    details.appendChild(summary);
-    details.appendChild(content);
-    diffHost.replaceWith(details);
   })();
 }
 
-async function handlePushFiles(files) {
+async function handlePushFiles(files, card, actionsRow, pushBtn) {
   if (!state.activeProjectId || !state.activeProject) {
     showToastMessage('Сначала выберите проект', 'warning');
     return;
@@ -735,7 +780,7 @@ async function handlePushFiles(files) {
     return;
   }
 
-  // 1. Secret Guard: живой ключ блокирует коммит без вариантов
+  // 1. Secret Guard
   const secretScan = scanFilesForSecrets(files);
   if (!secretScan.ok) {
     const target = secretScan.files[0];
@@ -751,8 +796,9 @@ async function handlePushFiles(files) {
   const validation = validateFilesSyntax(files);
   if (!validation.ok) {
     const errorFile = validation.errors[0];
+    const line = errorFile.error && errorFile.error.line ? ` (строка ${errorFile.error.line})` : '';
     const confirmed = window.confirm(
-      `⚠️ Синтаксическая ошибка в ${errorFile.path}${errorFile.error && errorFile.error.line ? ` (строка ${errorFile.error.line})` : ''}:\n${errorFile.error.message}\n\nВсё равно запушить в GitHub?`
+      `⚠️ Синтаксическая ошибка в ${errorFile.path}${line}:\n${errorFile.error.message}\n\nВсё равно запушить в GitHub?`
     );
     if (!confirmed) return;
   }
@@ -812,7 +858,8 @@ async function handlePushFiles(files) {
       }
     }
 
-    // 5. Кольцо чекпоинтов + горячий слот перед пушем
+    // 5. Кольцо точек: снимок перед пушем (для Rollback)
+    let checkpoint = null;
     if (repoState.paths.length) {
       const checkpointFiles = [];
       for (const path of repoState.paths) {
@@ -824,15 +871,20 @@ async function handlePushFiles(files) {
             const file = await client.getFile(path);
             if (file) checkpointFiles.push({ path, content: file.content });
           } catch {
-            /* файл недоступен для снапшота */
+            /* недоступен для снапшота */
           }
         }
       }
       if (checkpointFiles.length) {
-        await createCheckpoint(state.activeProjectId, checkpointFiles, 'Перед пушем из чата');
+        checkpoint = await createCheckpoint(
+          state.activeProjectId,
+          checkpointFiles,
+          'Перед пушем из чата'
+        );
       }
     }
 
+    // 6. Горячий слот перед пушем
     try {
       await saveCrashSlot(
         state.activeProjectId,
@@ -840,15 +892,18 @@ async function handlePushFiles(files) {
         { kind: 'push', room: state.activeRoom, fileCount: entries.length }
       );
     } catch {
-      /* горячий слот — лучшая попытка */
+      /* лучшая попытка */
     }
 
+    pushBtn.disabled = true;
     showToastMessage('Отправка файлов в GitHub…', 'info');
 
     const commit = await client.commitEntries(
       entries,
       `MindForge: обновление ${files.length} файл(ов) из чата`
     );
+
+    pushBtn.disabled = false;
 
     if (commit && commit.ok) {
       try {
@@ -857,11 +912,39 @@ async function handlePushFiles(files) {
         /* ignore */
       }
 
-      const rebasedNote = commit.rebased ? ' (ветка обновилась — выполнен авто-ребейз)' : '';
+      const rebasedNote = commit.rebased ? ' (выполнен авто-ребейз)' : '';
       showToastMessage(
         `Готово: ${files.length} файл(ов) запушено в GitHub${rebasedNote}`,
         'success'
       );
+
+      // Кнопка Rollback появляется в карточке после успешного коммита
+      if (checkpoint && actionsRow && !actionsRow.querySelector('.btn-rollback')) {
+        const rollbackBtn = document.createElement('button');
+        rollbackBtn.type = 'button';
+        rollbackBtn.className = 'btn btn-warning btn-mini btn-rollback';
+        rollbackBtn.textContent = '⏪ Rollback';
+        rollbackBtn.addEventListener('click', async () => {
+          const confirmed = window.confirm(
+            'Откатить проект к состоянию ДО этого пуша? Изменения из карточки будут отменены на GitHub.'
+          );
+          if (!confirmed) return;
+
+          try {
+            const snapshotFiles = await restoreCheckpoint(checkpoint.id);
+            await client.rollbackToSnapshot(
+              { files: snapshotFiles },
+              'MindForge: откат после пуша из чата'
+            );
+            showToastMessage('Откат выполнен — проект возвращён к состоянию до пуша ✓', 'success');
+            rollbackBtn.remove();
+            notifyCommit('chat-rollback');
+          } catch (error) {
+            showToastMessage(`Ошибка отката: ${error.message}`, 'error', 6000);
+          }
+        });
+        actionsRow.insertBefore(rollbackBtn, pushBtn);
+      }
 
       if (state.panel && state.panel.autoFileMap !== false) {
         try {
@@ -877,6 +960,7 @@ async function handlePushFiles(files) {
     }
   } catch (error) {
     showToastMessage(`Ошибка пуша: ${error.message}`, 'error');
+    if (pushBtn) pushBtn.disabled = false;
   }
 }
 
@@ -1162,7 +1246,7 @@ async function handleAnalyzePastedError() {
 }
 
 /* =========================================================================
-   8. Зона ввода: эргономика, черновики, визуальный viewport
+   8. Зона ввода
    ========================================================================= */
 
 function bindInputZone() {
@@ -1181,7 +1265,6 @@ function bindInputZone() {
       saveInputDraft();
     });
 
-    // Enter — всегда перенос строки; Ctrl/Cmd+Enter — отправка
     input.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
@@ -1433,7 +1516,7 @@ function applyTariffSelection() {
 }
 
 /* =========================================================================
-   11. Переключатель ветки main / dev
+   11. Переключатель веток main / dev
    ========================================================================= */
 
 function bindBranchSwitcher() {
@@ -1501,7 +1584,7 @@ function bindBranchSwitcher() {
 }
 
 /* =========================================================================
-   12. Отправка / Стоп / Resume / Офлайн-очередь
+   12. Отправка / Стоп / Resume
    ========================================================================= */
 
 async function handleSend() {
@@ -1529,18 +1612,14 @@ async function handleSend() {
   }
 
   if (!isOnline()) {
-    const queued = await enqueueOfflineMessage(
-      state.activeProjectId,
-      state.activeRoom,
-      text,
-      { source: 'offline-button' }
-    );
+    await enqueueOfflineMessage(state.activeProjectId, state.activeRoom, text, {
+      source: 'offline-button'
+    });
     input.value = '';
     saveInputDraft();
     autoResizeInput();
     updateQueueButton();
     showToastMessage('Нет сети — сообщение поставлено в офлайн-очередь', 'warning', 4000);
-    void queued;
     return;
   }
 
@@ -1554,7 +1633,6 @@ async function handleSend() {
   updateContextSensor();
 }
 
-/** Сохранение черновика сессии с троттлингом (crash_slot ведёт ai.js). */
 function createDraftSaver(sessionId) {
   let lastSavedAt = 0;
   return async (partialText) => {
@@ -1567,7 +1645,7 @@ function createDraftSaver(sessionId) {
         reason: 'streaming'
       });
     } catch {
-      /* черновик — лучшая попытка */
+      /* лучшая попытка */
     }
   };
 }
@@ -1645,7 +1723,7 @@ async function sendMessage(text, options = {}) {
         },
         onReasoning: () => updateReasoningIndicator(true),
         onUsage: () => {
-          /* usage обрабатывается в onDone через payload.usage */
+          /* usage обрабатывается в onDone */
         },
         onStatus: (status) => {
           if (status === 'receiving') {
@@ -1863,7 +1941,7 @@ function updateResumeButton() {
 }
 
 /* =========================================================================
-   13. Офлайн-очередь: кнопка и отправка при восстановлении сети
+   13. Офлайн-очередь
    ========================================================================= */
 
 function bindOfflineQueue() {
@@ -1936,7 +2014,7 @@ async function flushOfflineQueue() {
 }
 
 /* =========================================================================
-   14. Статус, таймер, SSE-индикатор
+   14. Статус и таймер
    ========================================================================= */
 
 function updateStatus(status) {
@@ -2002,7 +2080,7 @@ function updateReasoningIndicator(active) {
 }
 
 /* =========================================================================
-   15. Pre-flight: смета и перегруз
+   15. Pre-flight
    ========================================================================= */
 
 async function updatePreflight() {
@@ -2480,7 +2558,7 @@ export async function openDoctorWithCrashLog() {
 }
 
 /* =========================================================================
-   20. Глобальная точка доступа к состоянию чата
+   20. Глобальная точка доступа к состоянию
    ========================================================================= */
 
 if (typeof window !== 'undefined') {
