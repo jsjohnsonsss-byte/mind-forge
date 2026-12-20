@@ -1,32 +1,38 @@
 /* =========================================================================
    db.js — слой локального хранения MindForge (IndexedDB)
    -------------------------------------------------------------------------
-   Структура базы «mindforge-db» (version 2):
-     • keys        — глобальный пул профилей AI-шлюзов и GitHub-токенов
-                     (1 ключ используется для множества проектов).
-     • projects    — профили репозиториев + Паспорт проекта + раздельный учёт
-                     расходов по 4 комнатам и общий итог.
-     • sessions    — независимые ветки чатов по 4 комнатам, черновики обрывов
-                     стриминга и статусы выполнения.
-     • checkpoints — УМНОЕ КОЛЬЦО АВТОСОХРАНЕНИЯ (строго фиксированного размера):
-                     - rolling_checkpoints — кольцо из 10 последних рабочих
-                       точек (перезапись самого старого слота при 11-й);
-                     - pinned_milestones   — до 3 «золотых вех» ⭐, которые
-                       кольцо автоочистки никогда не трогает.
-     • crash_slots — АВАРИЙНЫЙ «ГОРЯЧИЙ СЛОТ» (1 на проект): перезаписывается
-                     на лету при каждом куске стриминга; переживает вылет.
-     • receipts    — журнал чеков: последние 25 запросов проекта с ценой.
-   Стратегия «без захламления»: количество записей жёстко ограничено,
-   самые старые слоты перезаписываются автоматически.
+   Структура базы «mindforge-db» (version 3):
+     • keys           — глобальный пул профилей AI-шлюзов и GitHub-токенов
+                        (1 ключ используется для множества проектов). Внутри:
+                        шаблон площадки, Base URL, API-ключ, GitHub-токен,
+                        настройки 5 ролей (theorist, technician, doctor,
+                        direct, router — модель, индивидуальный URL/ключ и
+                        «Образ мышления»), 4 тарифа и параметры Пульта ИИ.
+     • projects       — профили репозиториев + Паспорт проекта + раздельный
+                        учёт расходов по 4 ролям и общий счётчик.
+     • sessions       — независимые ветки чатов по 4 комнатам + черновики
+                        обрывов стриминга.
+     • offline_queue   — офлайн-очередь сообщений (отправка после восстановления
+                        соединения).
+     • checkpoints    — ТРЁХУРОВНЕВЫЙ КОЛЬЦЕВОЙ БУФЕР (строго фиксированного
+                        размера, без захламления памяти):
+                        - kind='rolling' — кольцо из 10 рабочих точек
+                          (при 11-й самая старая удаляется автоматически);
+                        - kind='pinned'  — до 3 «Золотых вех ⭐», которые
+                          автоочистка не трогает.
+     • crash_slots    — аварийный «горячий слот» (1 на проект): перезаписывается
+                        на лету при стриминге и перед пушем; переживает вылет.
+     • receipts       — журнал последних 25 чеков запросов проекта.
    ========================================================================= */
 
 export const DB_NAME = 'mindforge-db';
-export const DB_VERSION = 2;
+export const DB_VERSION = 3;
 
 export const STORES = Object.freeze({
   KEYS: 'keys',
   PROJECTS: 'projects',
   SESSIONS: 'sessions',
+  OFFLINE_QUEUE: 'offline_queue',
   CHECKPOINTS: 'checkpoints',
   CRASH_SLOTS: 'crash_slots',
   RECEIPTS: 'receipts'
@@ -174,6 +180,13 @@ function openDB() {
         const sessions = db.createObjectStore(STORES.SESSIONS, { keyPath: 'id' });
         sessions.createIndex('by_project', 'projectId', { unique: false });
         sessions.createIndex('by_project_room', ['projectId', 'room'], { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains(STORES.OFFLINE_QUEUE)) {
+        const queue = db.createObjectStore(STORES.OFFLINE_QUEUE, { keyPath: 'id' });
+        queue.createIndex('by_project', 'projectId', { unique: false });
+        queue.createIndex('by_project_room', ['projectId', 'room'], { unique: false });
+        queue.createIndex('by_project_created', ['projectId', 'createdAt'], { unique: false });
       }
 
       if (!db.objectStoreNames.contains(STORES.CHECKPOINTS)) {
@@ -969,8 +982,59 @@ export async function resetStuckStatuses() {
   return fixed;
 }
 
+/** Псевдоним для контроллера запуска (app.js): сброс зависших статусов. */
+export const clearStaleRunningStates = resetStuckStatuses;
+
 /* =========================================================================
-   6. Умное кольцо автосохранения (checkpoints + pinned milestones)
+   6. Офлайн-очередь сообщений (offline_queue)
+   ========================================================================= */
+
+/**
+ * Поставить сообщение в офлайн-очередь комнаты проекта
+ * (кнопка «📥 В очередь» при отсутствии сети).
+ */
+export async function enqueueOfflineMessage(projectId, room, content, meta = {}) {
+  assertRoom(room);
+
+  const record = {
+    id: createId('off'),
+    projectId,
+    room,
+    content: String(content ?? ''),
+    meta: deepClone(meta || {}),
+    createdAt: nowIso()
+  };
+
+  await putRecord(STORES.OFFLINE_QUEUE, record);
+  return record;
+}
+
+/** Список сообщений офлайн-очереди проекта (по комнате — опционально). */
+export async function listOfflineQueue(projectId, room = null) {
+  let records;
+  if (room) {
+    assertRoom(room);
+    records = await getAllFrom(STORES.OFFLINE_QUEUE, 'by_project_room', [projectId, room]);
+  } else {
+    records = await getAllFrom(STORES.OFFLINE_QUEUE, 'by_project', projectId);
+  }
+  return records.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+}
+
+/** Удалить сообщение из очереди (после успешной отправки). */
+export async function removeOfflineMessage(messageId) {
+  await deleteRecord(STORES.OFFLINE_QUEUE, messageId);
+}
+
+/** Полностью очистить офлайн-очередь проекта. */
+export async function clearOfflineQueue(projectId) {
+  const records = await getAllFrom(STORES.OFFLINE_QUEUE, 'by_project', projectId);
+  await Promise.all(records.map((record) => deleteRecord(STORES.OFFLINE_QUEUE, record.id)));
+  return records.length;
+}
+
+/* =========================================================================
+   7. Умный кольцевой буфер автосохранения (checkpoints)
    -------------------------------------------------------------------------
    Уровень 2: кольцо из 10 rolling-точек — снимок затронутых файлов
    перед каждым успешным коммитом; при переполнении самый старый слот
@@ -1019,9 +1083,7 @@ function buildCheckpointRecord(projectId, kind, files, label) {
 /** Урезать кольцо rolling-точек проекта до keepMax (самые старые удаляются). */
 export async function pruneRollingCheckpoints(projectId, keepMax = MAX_ROLLING_CHECKPOINTS) {
   const rolling = await getAllFrom(STORES.CHECKPOINTS, 'by_project_kind', [projectId, 'rolling']);
-  const sorted = rolling.sort((a, b) =>
-    String(a.createdAt).localeCompare(String(b.createdAt))
-  );
+  const sorted = rolling.sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
   const excess = sorted.length - keepMax;
   if (excess <= 0) return 0;
 
@@ -1154,7 +1216,7 @@ export async function createPinnedMilestone(projectId, files, label = '⭐ Зо�
 }
 
 /* =========================================================================
-   7. Аварийный «Горячий слот» (crash_slot) — уровень 1 защиты
+   8. Аварийный «Горячий слот» (crash_slot) — уровень 1 защиты
    -------------------------------------------------------------------------
    Один слот на проект, перезаписывается на лету при каждом куске стриминга
    и перед нажатием «Запушить». Переживает вылет приложения и перезагрузку
@@ -1204,11 +1266,11 @@ export async function listCrashSlots() {
 }
 
 /* =========================================================================
-   8. Журнал чеков (receipts) — последние 25 запросов проекта
+   9. Журнал чеков (receipts) — последние 25 запросов проекта
    ========================================================================= */
 
 /**
- * Добавить чек запроса: время, роль, модель, токены и стоимость в валюте.
+ * Добавить чек запроса: время, роль, модель, токены и стоимость.
  * Журнал жёстко ограничен 25 записями — старые чеки перезаписываются.
  */
 export async function addReceipt(projectId, receipt = {}) {
@@ -1257,21 +1319,36 @@ export async function clearReceipts(projectId) {
 }
 
 /* =========================================================================
-   9. Полная очистка данных проекта
+   10. Полная очистка данных проекта
    ========================================================================= */
 
 /**
  * Полный сброс проекта: удаляет сам проект, все его ветки чатов,
- * все точки кольца (включая «золотые вехи»), горячий слот и журнал чеков,
- * а также локальные ссылки на активные сессии этого проекта.
+ * офлайн-очередь, все точки кольца (включая «золотые вехи»),
+ * горячий слот и журнал чеков, а также локальные ссылки на активные
+ * сессии этого проекта.
  */
 export async function purgeProjectData(projectId) {
   const db = await openDB();
-  const result = { project: 0, sessions: 0, checkpoints: 0, crashSlots: 0, receipts: 0 };
+  const result = {
+    project: 0,
+    sessions: 0,
+    offlineQueue: 0,
+    checkpoints: 0,
+    crashSlots: 0,
+    receipts: 0
+  };
 
   await new Promise((resolve, reject) => {
     const tx = db.transaction(
-      [STORES.PROJECTS, STORES.SESSIONS, STORES.CHECKPOINTS, STORES.CRASH_SLOTS, STORES.RECEIPTS],
+      [
+        STORES.PROJECTS,
+        STORES.SESSIONS,
+        STORES.OFFLINE_QUEUE,
+        STORES.CHECKPOINTS,
+        STORES.CRASH_SLOTS,
+        STORES.RECEIPTS
+      ],
       'readwrite'
     );
 
@@ -1284,6 +1361,14 @@ export async function purgeProjectData(projectId) {
       const keys = sessionsRequest.result || [];
       result.sessions = keys.length;
       for (const key of keys) sessionsStore.delete(key);
+    };
+
+    const queueStore = tx.objectStore(STORES.OFFLINE_QUEUE);
+    const queueRequest = queueStore.index('by_project').getAllKeys(projectId);
+    queueRequest.onsuccess = () => {
+      const keys = queueRequest.result || [];
+      result.offlineQueue = keys.length;
+      for (const key of keys) queueStore.delete(key);
     };
 
     const checkpointsStore = tx.objectStore(STORES.CHECKPOINTS);
@@ -1333,7 +1418,7 @@ export async function deleteProject(projectId) {
 }
 
 /* =========================================================================
-   10. Экспорт / импорт всей базы (AES-GCM через Web Crypto API)
+   11. Экспорт / импорт всей базы (AES-GCM через Web Crypto API)
    ========================================================================= */
 
 const PBKDF2_ITERATIONS = 150000;
@@ -1474,24 +1559,27 @@ function restoreActiveSessions(map) {
 }
 
 /**
- * Экспорт всей базы (6 хранилищ, включая кольцо чекпоинтов, горячие слоты
- * и журнал чеков). При options.passphrase — шифрование AES-GCM.
+ * Экспорт всей базы (7 хранилищ: ключи, проекты, сессии, офлайн-очередь,
+ * кольцо чекпоинтов, горячие слоты, журнал чеков).
+ * При options.passphrase — шифрование AES-GCM.
  */
 export async function exportDatabase(options = {}) {
-  const [keys, projects, sessions, checkpoints, crashSlots, receipts] = await Promise.all([
-    getAllFrom(STORES.KEYS),
-    getAllFrom(STORES.PROJECTS),
-    getAllFrom(STORES.SESSIONS),
-    getAllFrom(STORES.CHECKPOINTS),
-    getAllFrom(STORES.CRASH_SLOTS),
-    getAllFrom(STORES.RECEIPTS)
-  ]);
+  const [keys, projects, sessions, offlineQueue, checkpoints, crashSlots, receipts] =
+    await Promise.all([
+      getAllFrom(STORES.KEYS),
+      getAllFrom(STORES.PROJECTS),
+      getAllFrom(STORES.SESSIONS),
+      getAllFrom(STORES.OFFLINE_QUEUE),
+      getAllFrom(STORES.CHECKPOINTS),
+      getAllFrom(STORES.CRASH_SLOTS),
+      getAllFrom(STORES.RECEIPTS)
+    ]);
 
   const snapshot = {
     format: 'mindforge-db',
-    version: 2,
+    version: 3,
     exportedAt: nowIso(),
-    data: { keys, projects, sessions, checkpoints, crashSlots, receipts },
+    data: { keys, projects, sessions, offlineQueue, checkpoints, crashSlots, receipts },
     meta: {
       activeKeyId: getActiveKeyId(),
       activeSessions: collectActiveSessions()
@@ -1505,7 +1593,7 @@ export async function exportDatabase(options = {}) {
     const envelope = await encryptJSON(snapshot, String(options.passphrase));
     return {
       format: 'mindforge-db',
-      version: 2,
+      version: 3,
       encrypted: true,
       ...envelope
     };
@@ -1521,6 +1609,7 @@ async function replaceAllData(data) {
     [STORES.KEYS, Array.isArray(data.keys) ? data.keys : []],
     [STORES.PROJECTS, Array.isArray(data.projects) ? data.projects : []],
     [STORES.SESSIONS, Array.isArray(data.sessions) ? data.sessions : []],
+    [STORES.OFFLINE_QUEUE, Array.isArray(data.offlineQueue) ? data.offlineQueue : []],
     [STORES.CHECKPOINTS, Array.isArray(data.checkpoints) ? data.checkpoints : []],
     [STORES.CRASH_SLOTS, Array.isArray(data.crashSlots) ? data.crashSlots : []],
     [STORES.RECEIPTS, Array.isArray(data.receipts) ? data.receipts : []]
@@ -1557,8 +1646,8 @@ async function replaceAllData(data) {
 }
 
 /**
- * Импорт всей базы из строки или объекта (в т.ч. старых архивов v1
- * с хранилищем snapshots — они конвертируются в кольцо чекпоинтов).
+ * Импорт всей базы из строки или объекта (в т.ч. старых архивов v1/v2 —
+ * хранилище snapshots конвертируется в кольцо чекпоинтов).
  */
 export async function importDatabase(source, options = {}) {
   let parsed = source;
@@ -1647,14 +1736,16 @@ export async function clearAllData() {
 
 /** Статистика хранилища: количество записей и оценка занятия диска. */
 export async function getStorageStats() {
-  const [keys, projects, sessions, checkpoints, crashSlots, receipts] = await Promise.all([
-    getAllFrom(STORES.KEYS),
-    getAllFrom(STORES.PROJECTS),
-    getAllFrom(STORES.SESSIONS),
-    getAllFrom(STORES.CHECKPOINTS),
-    getAllFrom(STORES.CRASH_SLOTS),
-    getAllFrom(STORES.RECEIPTS)
-  ]);
+  const [keys, projects, sessions, offlineQueue, checkpoints, crashSlots, receipts] =
+    await Promise.all([
+      getAllFrom(STORES.KEYS),
+      getAllFrom(STORES.PROJECTS),
+      getAllFrom(STORES.SESSIONS),
+      getAllFrom(STORES.OFFLINE_QUEUE),
+      getAllFrom(STORES.CHECKPOINTS),
+      getAllFrom(STORES.CRASH_SLOTS),
+      getAllFrom(STORES.RECEIPTS)
+    ]);
 
   let estimate = null;
   try {
@@ -1671,6 +1762,7 @@ export async function getStorageStats() {
       keys: keys.length,
       projects: projects.length,
       sessions: sessions.length,
+      offlineQueue: offlineQueue.length,
       checkpoints: checkpoints.length,
       crashSlots: crashSlots.length,
       receipts: receipts.length
@@ -1680,10 +1772,7 @@ export async function getStorageStats() {
 }
 
 /* =========================================================================
-   11. Совместимость: старые имена снапшотов → новое кольцо
-   -------------------------------------------------------------------------
-   Активные модули используют createCheckpoint / restoreCheckpoint напрямую.
-   Алиасы оставлены, чтобы промежуточные сборки не падали на импортах.
+   12. Совместимость: старые имена снапшотов → новое кольцо
    ========================================================================= */
 
 export const createSnapshot = createCheckpoint;
