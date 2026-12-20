@@ -3,12 +3,13 @@
    -------------------------------------------------------------------------
    • 4 изолированные комнаты (Теоретик, Техник, Доктор, Прямой) с панелью
      улик Доктора и сворачиванием длинных сообщений (>N слов).
-   • Умные кнопки: «➔ В ввод Технику», «📝 Записать в память», «🔄 Повторить».
+   • Умные кнопки: «➔ В ввод Технику» (ТЗ и код передаются ЦЕЛИКОМ),
+     «📝 Записать в память», «🔄 Повторить».
    • Карточка файлов: вкладки «📄 Все файлы» / «± Только изменения»,
      валидация, Secret Guard, «▶ Запустить здесь (Превью)», «🚀 Запушить
      в GitHub» и «⏪ Rollback» после успешного коммита.
-   • Эргономика: Enter — перенос строки, корзина контекста с весом,
-     датчик перегруза, ветки main/dev, офлайн-очередь, «Стоп», «Дописать».
+   • Кнопка «■ Стоп» видна всё время стриминга и жёстко сбрасывает
+     зависший запрос — приложение не запирается.
    ========================================================================= */
 
 import {
@@ -50,7 +51,6 @@ import {
 import {
   parseResponseFiles,
   extractTransferBlocks,
-  extractFallbackSummary,
   validateFilesSyntax,
   validateImportsAndLinks,
   scanFilesForSecrets,
@@ -140,6 +140,7 @@ export function initChatUI() {
   applyTariffSelection();
 
   loadInputDraft();
+  setStreamingUI(false);
   refreshAll();
 
   window.addEventListener('beforeunload', () => saveInputDraft());
@@ -209,7 +210,38 @@ function notifyCommit(source) {
 }
 
 /* =========================================================================
-   3. Комнаты
+   3. Переключение «Отправить» ↔ «Стоп» и жёсткий сброс
+   ========================================================================= */
+
+function setStreamingUI(streaming) {
+  const sendBtn = elements['btn-send'];
+  const stopBtn = elements['btn-stop'];
+
+  if (sendBtn) {
+    sendBtn.hidden = streaming;
+  }
+  if (stopBtn) {
+    stopBtn.hidden = !streaming;
+  }
+}
+
+/** Жёсткий сброс стриминга: останавливает потоки и разблокирует ввод. */
+function forceStreamingReset() {
+  try {
+    stopAllStreams();
+  } catch {
+    /* ignore */
+  }
+
+  state.streaming = false;
+  stopStreamTimer();
+  updateStatus('idle');
+  updateResumeButton();
+  setStreamingUI(false);
+}
+
+/* =========================================================================
+   4. Комнаты
    ========================================================================= */
 
 function bindTabs() {
@@ -272,7 +304,7 @@ export async function loadActiveSession() {
 }
 
 /* =========================================================================
-   4. Рендер ленты
+   5. Рендер ленты
    ========================================================================= */
 
 function renderMessages() {
@@ -462,7 +494,7 @@ function buildCodeBlock(lang, code) {
 }
 
 /* =========================================================================
-   5. Сворачивание длинных сообщений
+   6. Сворачивание длинных сообщений
    ========================================================================= */
 
 function applyWordCollapse(container) {
@@ -519,7 +551,7 @@ function getWordCollapseThreshold() {
 }
 
 /* =========================================================================
-   6. Умные кнопки и карточка файлов с вкладками и Rollback
+   7. Умные кнопки и карточка файлов
    ========================================================================= */
 
 function appendSmartButtons(wrap, message) {
@@ -563,7 +595,6 @@ function buildFilePreviewCard(files) {
   header.appendChild(name);
   card.appendChild(header);
 
-  // --- Вкладки: «📄 Все файлы» / «± Только изменения» ---
   const tabsRow = document.createElement('div');
   tabsRow.className = 'file-card-actions';
   tabsRow.style.borderTop = '0';
@@ -583,7 +614,6 @@ function buildFilePreviewCard(files) {
   tabsRow.appendChild(tabDiff);
   card.appendChild(tabsRow);
 
-  // Контент вкладки «Все файлы»
   const filesView = document.createElement('div');
   const validationResult = validateFilesSyntax(files);
   const secretScan = scanFilesForSecrets(files);
@@ -621,7 +651,6 @@ function buildFilePreviewCard(files) {
   }
   card.appendChild(filesView);
 
-  // Контент вкладки «Только изменения» (заполняется лениво)
   const diffView = document.createElement('div');
   diffView.hidden = true;
   const diffPlaceholder = document.createElement('div');
@@ -643,10 +672,8 @@ function buildFilePreviewCard(files) {
   tabDiff.addEventListener('click', () => selectTab(true));
   selectTab(false);
 
-  // Ленивая загрузка диффа
   loadDiffsInto(diffView, files, tabDiff);
 
-  // --- Действия: Превью / Запушить (Rollback добавляется после пуша) ---
   const actionsRow = document.createElement('div');
   actionsRow.className = 'file-card-actions';
 
@@ -680,7 +707,6 @@ function buildFilePreviewCard(files) {
   return card;
 }
 
-/** Ленивая загрузка диффа ± с репозиторием во вкладку «Только изменения». */
 function loadDiffsInto(diffView, files, tabDiff) {
   (async () => {
     if (!state.activeProjectId || !state.activeProject) {
@@ -730,12 +756,10 @@ function loadDiffsInto(diffView, files, tabDiff) {
 
     if (!diffs.length) {
       tabDiff.textContent = '± Нет изменений';
-      diffView.appendChild(
-        Object.assign(document.createElement('div'), {
-          className: 'form-hint',
-          textContent: 'Изменений относительно репозитория нет — все файлы новые.'
-        })
-      );
+      const noChanges = document.createElement('div');
+      noChanges.className = 'form-hint';
+      noChanges.textContent = 'Изменений относительно репозитория нет — все файлы новые.';
+      diffView.appendChild(noChanges);
       return;
     }
 
@@ -780,7 +804,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
     return;
   }
 
-  // 1. Secret Guard
   const secretScan = scanFilesForSecrets(files);
   if (!secretScan.ok) {
     const target = secretScan.files[0];
@@ -792,7 +815,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
     return;
   }
 
-  // 2. Предупреждение при ошибке синтаксиса
   const validation = validateFilesSyntax(files);
   if (!validation.ok) {
     const errorFile = validation.errors[0];
@@ -813,7 +835,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
       branch: state.currentBranch || state.activeProject.branch || 'main'
     });
 
-    // 3. Проверка связей и порядка библиотек
     const repoState = await client.getRepoCodeMap();
     const links = validateImportsAndLinks(entries, repoState.paths, {
       repoFilesMap: repoState.filesMap
@@ -840,7 +861,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
       );
     }
 
-    // 4. Diff Guard
     const dgSettings = await getDiffGuardSettings(keyId);
     const oldFiles = [];
     for (const file of files) {
@@ -858,7 +878,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
       }
     }
 
-    // 5. Кольцо точек: снимок перед пушем (для Rollback)
     let checkpoint = null;
     if (repoState.paths.length) {
       const checkpointFiles = [];
@@ -884,7 +903,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
       }
     }
 
-    // 6. Горячий слот перед пушем
     try {
       await saveCrashSlot(
         state.activeProjectId,
@@ -918,7 +936,6 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
         'success'
       );
 
-      // Кнопка Rollback появляется в карточке после успешного коммита
       if (checkpoint && actionsRow && !actionsRow.querySelector('.btn-rollback')) {
         const rollbackBtn = document.createElement('button');
         rollbackBtn.type = 'button';
@@ -964,26 +981,60 @@ async function handlePushFiles(files, card, actionsRow, pushBtn) {
   }
 }
 
+/**
+ * «➔ В ввод Технику»: ТЗ и код передаются ЦЕЛИКОМ, без вырезания
+ * блоков кода и без молчаливой обрезки до 2000 символов.
+ */
 async function handleSendToTechnician(message) {
-  const blocks = extractTransferBlocks(message.content || '');
-  const summary =
-    blocks.taskForTechnician ||
-    blocks.recipe ||
-    extractFallbackSummary(message.content || '');
+  const content = String(message.content || '');
 
-  if (!summary) {
-    showToastMessage('В ответе нет блока ТЗ для Техника', 'warning');
+  // 1. Приоритет: блок «=== ТЗ ДЛЯ ТЕХНИКА ===» — передаётся ЦЕЛИКОМ
+  const blocks = extractTransferBlocks(content);
+  let payload = null;
+  let payloadLabel = '';
+
+  if (blocks.taskForTechnician) {
+    payload = blocks.taskForTechnician;
+    payloadLabel = 'ТЗ Технику';
+  } else if (blocks.recipe) {
+    payload = blocks.recipe;
+    payloadLabel = 'рецепт';
+  } else {
+    // 2. Если в ответе есть файлы с путями — код передаётся ЦЕЛИКОМ
+    const parsed = parseResponseFiles(content);
+    if (parsed.knownFiles.length > 0) {
+      payload = content;
+      payloadLabel = `код (${parsed.knownFiles.length} файл(ов))`;
+    } else {
+      // 3. Фоллбэк: весь ответ без вырезания кода
+      payload = content;
+      payloadLabel = 'ответ';
+    }
+  }
+
+  if (!payload || !payload.trim()) {
+    showToastMessage('В ответе нет ТЗ или кода для передачи Технику', 'warning');
     return;
+  }
+
+  // Защита от переполнения поля ввода: предупреждение вместо молчаливой обрезки
+  const MAX_PAYLOAD = 30000;
+  if (payload.length > MAX_PAYLOAD) {
+    const proceed = window.confirm(
+      `Ответ очень большой (${payload.length} символов). Передать первые ${MAX_PAYLOAD} символов?`
+    );
+    if (!proceed) return;
+    payload = payload.slice(0, MAX_PAYLOAD);
   }
 
   await switchRoom('technician');
   const input = elements['prompt-input'];
   if (input) {
-    input.value = summary;
+    input.value = payload;
     input.focus();
     autoResizeInput();
     saveInputDraft();
-    showToastMessage('ТЗ вставлено в поле ввода Техника', 'success');
+    showToastMessage(`Передано в ввод Техника: ${payloadLabel} целиком`, 'success');
   }
 }
 
@@ -1005,7 +1056,7 @@ async function handleWriteToMemory(message) {
     return;
   }
 
-  const summary = extractFallbackSummary(message.content || '');
+  const summary = extractPlainSummary(message.content || '');
   if (!summary) {
     showToastMessage('Не удалось извлечь выжимку из ответа', 'warning');
     return;
@@ -1038,9 +1089,23 @@ async function handleWriteToMemory(message) {
   }
 }
 
+/** Выжимка текста без блоков кода (для записи в DEVLOG — код не нужен). */
+function extractPlainSummary(text) {
+  const withoutCode = String(text ?? '')
+    .replace(/`{3,}[\s\S]*?`{3,}/g, ' ')
+    .replace(/`{1,2}[^`\n]*`{1,2}/g, ' ');
+
+  const paragraphs = withoutCode
+    .split(/\n{2,}/)
+    .map((paragraph) => paragraph.trim())
+    .filter((paragraph) => paragraph.length > 30 && !/^[-=*#]/.test(paragraph));
+
+  return paragraphs.slice(-3).join('\n\n').slice(0, 1500);
+}
+
 async function handleRetry(message) {
   if (state.streaming) {
-    showToastMessage('Дождитесь завершения текущего запроса', 'warning');
+    showToastMessage('Сначала остановите текущий запрос кнопкой «■ Стоп»', 'warning');
     return;
   }
 
@@ -1076,7 +1141,7 @@ async function handleRetry(message) {
 }
 
 /* =========================================================================
-   7. Панель Доктора
+   8. Панель Доктора
    ========================================================================= */
 
 function bindDoctorPanel() {
@@ -1246,7 +1311,7 @@ async function handleAnalyzePastedError() {
 }
 
 /* =========================================================================
-   8. Зона ввода
+   9. Зона ввода
    ========================================================================= */
 
 function bindInputZone() {
@@ -1370,7 +1435,7 @@ function openFullscreenEditor() {
 }
 
 /* =========================================================================
-   9. Вложения и корзина контекста
+   10. Вложения и корзина контекста
    ========================================================================= */
 
 async function attachFile(file) {
@@ -1487,7 +1552,7 @@ async function handleTrimContext() {
 }
 
 /* =========================================================================
-   10. Полоса тарифов
+   11. Полоса тарифов
    ========================================================================= */
 
 function bindTariffStrip() {
@@ -1516,7 +1581,7 @@ function applyTariffSelection() {
 }
 
 /* =========================================================================
-   11. Переключатель веток main / dev
+   12. Переключатель веток main / dev
    ========================================================================= */
 
 function bindBranchSwitcher() {
@@ -1584,7 +1649,7 @@ function bindBranchSwitcher() {
 }
 
 /* =========================================================================
-   12. Отправка / Стоп / Resume
+   13. Отправка / Стоп / Resume
    ========================================================================= */
 
 async function handleSend() {
@@ -1603,7 +1668,7 @@ async function handleSend() {
   }
 
   if (state.streaming) {
-    showToastMessage('Дождитесь завершения текущего запроса', 'warning');
+    showToastMessage('Дождитесь завершения запроса или нажмите «■ Стоп»', 'warning');
     return;
   }
 
@@ -1703,6 +1768,7 @@ async function sendMessage(text, options = {}) {
 
   state.streaming = true;
   state.streamStartedAt = Date.now();
+  setStreamingUI(true);
 
   try {
     const result = await runChat({
@@ -1759,6 +1825,7 @@ async function sendMessage(text, options = {}) {
     stopStreamTimer();
     updateStatus('idle');
     updateResumeButton();
+    setStreamingUI(false);
   }
 }
 
@@ -1838,14 +1905,13 @@ async function handleStreamBreak(sessionId, partialText) {
 }
 
 function handleStop() {
-  if (stopAllStreams()) {
-    showToastMessage('Генерация остановлена', 'info');
-  }
+  forceStreamingReset();
+  showToastMessage('Генерация остановлена', 'info');
 }
 
 async function handleResumeStream() {
   if (state.streaming) {
-    showToastMessage('Дождитесь завершения текущего запроса', 'warning');
+    showToastMessage('Сначала остановите текущий запрос кнопкой «■ Стоп»', 'warning');
     return;
   }
 
@@ -1882,6 +1948,7 @@ async function handleResumeStream() {
   startStreamTimer();
 
   state.streaming = true;
+  setStreamingUI(true);
 
   const panel = state.panel;
   const memoryFiles = await loadMemoryFiles();
@@ -1931,6 +1998,7 @@ async function handleResumeStream() {
     stopStreamTimer();
     updateStatus('idle');
     updateResumeButton();
+    setStreamingUI(false);
   }
 }
 
@@ -1941,7 +2009,7 @@ function updateResumeButton() {
 }
 
 /* =========================================================================
-   13. Офлайн-очередь
+   14. Офлайн-очередь
    ========================================================================= */
 
 function bindOfflineQueue() {
@@ -2014,7 +2082,7 @@ async function flushOfflineQueue() {
 }
 
 /* =========================================================================
-   14. Статус и таймер
+   15. Статус и таймер
    ========================================================================= */
 
 function updateStatus(status) {
@@ -2080,7 +2148,7 @@ function updateReasoningIndicator(active) {
 }
 
 /* =========================================================================
-   15. Pre-flight
+   16. Pre-flight
    ========================================================================= */
 
 async function updatePreflight() {
@@ -2110,7 +2178,7 @@ async function updatePreflight() {
 }
 
 /* =========================================================================
-   16. История веток, «Новый чат», «Сжать чат»
+   17. История веток, «Новый чат», «Сжать чат»
    ========================================================================= */
 
 async function renderHistoryBranches() {
@@ -2202,7 +2270,7 @@ async function createNewChat(withSummary) {
 
   let summary = null;
   if (withSummary && state.messages.length) {
-    summary = extractFallbackSummary(
+    summary = extractPlainSummary(
       state.messages.map((m) => `${m.role}: ${m.content}`).join('\n\n')
     );
   }
@@ -2217,7 +2285,6 @@ async function createNewChat(withSummary) {
   state.messages = session.messages || [];
   state.resumeDraft = null;
 
-  // «С чистого листа» — следующему запросу передаётся строго пустая история
   state.cleanSlate = !withSummary;
 
   await renderHistoryBranches();
@@ -2239,7 +2306,7 @@ async function handleCompressChat() {
     return;
   }
 
-  const summaryText = extractFallbackSummary(
+  const summaryText = extractPlainSummary(
     state.messages.map((m) => `${m.role}: ${m.content}`).join('\n\n')
   );
 
@@ -2250,7 +2317,7 @@ async function handleCompressChat() {
 }
 
 /* =========================================================================
-   17. Навигация и кнопки прыжка
+   18. Навигация и кнопки прыжка
    ========================================================================= */
 
 function bindNavigation() {
@@ -2310,7 +2377,7 @@ function bindJumpButtons() {
 }
 
 /* =========================================================================
-   18. Заголовок проекта и расходы
+   19. Заголовок проекта и расходы
    ========================================================================= */
 
 export async function refreshProjectInHeader() {
@@ -2400,7 +2467,7 @@ function formatTime(iso) {
 }
 
 /* =========================================================================
-   19. Публичное API
+   20. Публичное API
    ========================================================================= */
 
 export async function refreshAll() {
@@ -2558,10 +2625,12 @@ export async function openDoctorWithCrashLog() {
 }
 
 /* =========================================================================
-   20. Глобальная точка доступа к состоянию
+   21. Глобальная точка доступа к состоянию
    ========================================================================= */
 
 if (typeof window !== 'undefined') {
   window.MindForge = window.MindForge || {};
   window.MindForge.__chatGetState = getChatState;
+  // Аварийный сброс зависшего стриминга из консоли: window.MindForge.forceStop()
+  window.MindForge.forceStop = forceStreamingReset;
 }
