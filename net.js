@@ -5,9 +5,12 @@
      с моментальными кусками текста внутри Android WebView, фоллбэком на
      CapacitorHttp при CORS/ручном тумблере, удержанием WakeLock, контролем
      возврата из фона и сторожевым таймером молчания (Watchdog 25 с после
-     возврата из фона) — сохраняет уже скачанный фрагмент в crash_slot.
+     возврата из фона) — сохраняет скачанный фрагмент в crash_slot.
    • universalFetch — надёжный транспорт для GitHub API (таймаут 180 000 мс,
      авто-повтор при 429/502/503, бинарные ответы arraybuffer).
+     ЗАЩИТА ОТ НЕГОТОВНОГО МОСТА: при сбое нативного запроса (плагин
+     объявлен, но мост Capacitor ещё не готов) — автоматический retry
+     браузерным fetch, а не падение «CapacitorHttp недоступен».
    • exportFileReliably — тройной гарантированный экспорт файлов:
      1) Capacitor Filesystem → Documents/MindForge/ с точным путём;
      2) navigator.share с объектом File;
@@ -20,10 +23,7 @@ import { saveCrashSlot } from './db.js';
 
 const NATIVE_HTTP_STORAGE_KEY = 'mindforge.nativeHttp';
 
-/** Порог молчания сокета после возврата приложения из фона. */
 export const SILENCE_AFTER_RESUME_MS = 25000;
-
-/** Порог молчания сокета в обычном foreground-режиме. */
 export const FOREGROUND_STALL_MS = 60000;
 
 const WATCHDOG_INTERVAL_MS = 3000;
@@ -39,7 +39,6 @@ let activeStream = null;
    1. Ошибки и базовые утилиты
    ========================================================================= */
 
-/** HTTP-ошибка с кодом статуса и телом ответа. */
 export class HttpError extends Error {
   constructor(message, status = 0, body = null) {
     super(message);
@@ -74,7 +73,6 @@ function safeReadText(response) {
     : Promise.resolve('');
 }
 
-/** Заголовок из Headers или обычного объекта (без учёта регистра). */
 export function getHeader(headers, name) {
   if (!headers) return null;
   const lowerName = String(name).toLowerCase();
@@ -102,7 +100,6 @@ export function isOnline() {
   return navigator.onLine !== false;
 }
 
-/** Доступен ли нативный CapacitorHttp (только внутри APK). */
 export function isCapacitorHttpAvailable() {
   if (!hasWindow()) return false;
   try {
@@ -116,7 +113,6 @@ export function isCapacitorHttpAvailable() {
   }
 }
 
-/** Доступен ли нативный плагин Capacitor Filesystem. */
 export function isFilesystemPluginAvailable() {
   if (!hasWindow()) return false;
   try {
@@ -130,7 +126,6 @@ export function isFilesystemPluginAvailable() {
   return false;
 }
 
-/** Положение тумблера «Нативный HTTP». */
 export function isNativeHttpEnabled() {
   try {
     return localStorage.getItem(NATIVE_HTTP_STORAGE_KEY) === '1';
@@ -139,7 +134,6 @@ export function isNativeHttpEnabled() {
   }
 }
 
-/** Установить тумблер «Нативный HTTP». */
 export function setNativeHttpEnabled(enabled) {
   try {
     if (enabled) {
@@ -152,7 +146,6 @@ export function setNativeHttpEnabled(enabled) {
   }
 }
 
-/** Идёт ли сейчас активный поток стриминга. */
 export function isStreaming() {
   return Boolean(activeStream);
 }
@@ -161,10 +154,6 @@ export function isStreaming() {
    2. Очистка секретов и копирование в буфер
    ========================================================================= */
 
-/**
- * Очистка любых ключей и токенов (sk-..., ghp_..., github_pat_..., Bearer ...)
- * из текста перед отправкой в нейросеть.
- */
 export function redactSecrets(text) {
   if (text === null || text === undefined) return '';
   let output = String(text);
@@ -193,11 +182,6 @@ export function redactSecrets(text) {
   return output;
 }
 
-/**
- * Надёжное копирование текста для Android WebView:
- * navigator.clipboard.writeText + обязательный фоллбэк через временный
- * textarea и document.execCommand('copy').
- */
 export async function copyToClipboard(text) {
   const value = String(text ?? '');
   if (!value) return false;
@@ -382,7 +366,7 @@ function mergeUsage(current, next) {
 }
 
 async function nativeRequest(url, options = {}) {
-  const capacitorHttp = window.CapacitorHttp;
+  const capacitorHttp = hasWindow() ? window.CapacitorHttp : null;
   if (!capacitorHttp || typeof capacitorHttp.request !== 'function') {
     throw new Error('CapacitorHttp недоступен');
   }
@@ -398,23 +382,6 @@ async function nativeRequest(url, options = {}) {
   });
 }
 
-/**
- * Потоковый запрос к AI-шлюзу с моментальным стримингом.
- *
- * options:
- *   { method, headers, body, signal, nativeHttp (true|false|undefined),
- *     nativeTimeout, crashSlot: { projectId, room } }
- *   crashSlot — если задан, сторожевой таймер молчания сохраняет уже
- *   скачанный фрагмент в аварийный «горячий слот» проекта для кнопки
- *   «⚡ Дописать с места обрыва».
- * callbacks:
- *   { onToken(delta, fullText), onDone({text, usage, finishReason, ...}),
- *     onAbort({partialText, reason, usage}), onError({error, partialText, phase, usage}),
- *     onUsage(usage), onStatus(status, extra) }
- *
- * Возвращает Promise, разрешающийся итоговым объектом статуса:
- *   { status: 'done' | 'aborted' | 'error' | 'superseded', ... }
- */
 export async function streamChatCompletion(url, options = {}, callbacks = {}) {
   if (!url) {
     throw new Error('streamChatCompletion: url обязателен');
@@ -422,7 +389,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
 
   const gen = ++requestGen;
 
-  // Новый запрос делает предыдущий устаревшим.
   if (activeStream && activeStream.controller) {
     activeStream.abortReason.value = 'superseded';
     try {
@@ -471,16 +437,13 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
     ? options.crashSlot
     : null;
 
-  /** Сохранение фрагмента в аварийный «горячий слот» проекта. */
   const persistCrashSlot = (text, reason) => {
     if (!crashSlotTarget || !text) return;
     saveCrashSlot(crashSlotTarget.projectId, text, {
       kind: 'stream-break',
       reason: reason || 'watchdog',
       room: crashSlotTarget.room || null
-    }).catch(() => {
-      /* горячий слот — лучшая попытка */
-    });
+    }).catch(() => {});
   };
 
   const clearWatchdog = () => {
@@ -509,7 +472,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
       return;
     }
 
-    // Возврат из фона: начинаем отсчёт заново и пере-захватываем WakeLock.
     if (wasHidden) {
       resumedAt = Date.now();
       lastChunkAt = Date.now();
@@ -564,7 +526,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
     finished = true;
     cleanup();
 
-    // Сохраняем скачанный фрагмент в горячий слот при обрыве
     persistCrashSlot(partialText, reason || 'user');
 
     if (gen !== requestGen) {
@@ -607,13 +568,11 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
     return finalPayload;
   };
 
-  // Остановка через AbortController: пользователь, watchdog или supersede.
   controller.signal.addEventListener('abort', () => {
     if (finished) return;
     settleAbort(abortReason.value || 'user');
   });
 
-  // Внешний AbortSignal (например, от UI-кнопки «Стоп»).
   if (options.signal) {
     if (options.signal.aborted) {
       return settleAbort('external');
@@ -803,11 +762,11 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
     }
   };
 
-  const nativeForced = options.nativeHttp === true || isNativeHttpEnabled();
+  const nativeForced =
+    options.nativeHttp === true || isNativeHttpEnabled();
   const nativeForbidden = options.nativeHttp === false;
   const nativeAvailable = isCapacitorHttpAvailable();
 
-  // Явно включённый тумблер «Нативный HTTP» — сразу идём через CapacitorHttp.
   if (nativeForced && !nativeForbidden && nativeAvailable) {
     emitStatus('native');
     nativeFallbackUsed = true;
@@ -827,7 +786,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
       return settleAbort(abortReason.value || 'user');
     }
 
-    // Ошибка CORS/сети — автоматически переключаемся на CapacitorHttp.
     if (!nativeForbidden && nativeAvailable && isCorsLikeError(error)) {
       emitStatus('native-fallback', { reason: 'cors' });
       nativeFallbackUsed = true;
@@ -852,7 +810,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const isEventStream = contentType.includes('text/event-stream');
 
-  // JSON-ответ (не SSE) — читаем целиком и разбираем одним куском.
   if (contentType.includes('application/json') && !isEventStream) {
     const text = await response.text();
     return handleFullText(text);
@@ -872,7 +829,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
       const { done, value } = await reader.read();
       if (done) break;
 
-      // Любые байты — признак жизни сокета (включая SSE keep-alive).
       lastChunkAt = Date.now();
       buffer += decoder.decode(value, { stream: true });
 
@@ -907,7 +863,6 @@ export async function streamChatCompletion(url, options = {}, callbacks = {}) {
   }
 }
 
-/** Немедленная остановка активного потока (кнопка «Стоп»). */
 export function abortActiveStream(reason = 'user') {
   if (!activeStream) return false;
   activeStream.abortReason.value = reason;
@@ -1009,34 +964,32 @@ async function fetchRequest(url, { method, headers, body, responseType, timeout 
   }
 }
 
+/**
+ * ИСПРАВЛЕНИЕ «CapacitorHttp недоступен»: нативный запрос обёрнут в защиту.
+ * Если плагин объявлен, но мост ещё не готов (или запрос через него упал) —
+ * автоматически выполняется retry браузерным fetch вместо падения.
+ */
 async function performRequest(url, { method, headers, body, responseType, timeout, useNative }) {
   if (useNative) {
-    const native = await nativeRequest(url, {
-      method,
-      headers,
-      body,
-      responseType: responseType === 'arraybuffer' ? 'arraybuffer' : 'text',
-      timeout
-    });
-    return normalizeNativeResponse(native, responseType);
+    try {
+      const native = await nativeRequest(url, {
+        method,
+        headers,
+        body,
+        responseType: responseType === 'arraybuffer' ? 'arraybuffer' : 'text',
+        timeout
+      });
+      return normalizeNativeResponse(native, responseType);
+    } catch (nativeError) {
+      // Мост не готов или нативный запрос сорвался — фоллбэк на fetch.
+      console.warn('[MindForge net] нативный запрос не удался, фоллбэк на fetch:', nativeError.message);
+      return fetchRequest(url, { method, headers, body, responseType, timeout });
+    }
   }
 
   return fetchRequest(url, { method, headers, body, responseType, timeout });
 }
 
-/**
- * Универсальный запрос: GitHub API и служебные вызовы.
- *
- * options:
- *   { method, headers, body, query, responseType ('json'|'text'|'arraybuffer'),
- *     timeout (по умолчанию 180000 мс), retries (по умолчанию 2), native }
- *
- * Возвращает нормализованный ответ:
- *   { ok, status, statusText, headers, data, url }
- *
- * Автоматический повтор при сбоях 429 / 502 / 503 и сетевых ошибках
- * (с учётом Retry-After и экспоненциальной задержкой).
- */
 export async function universalFetch(url, options = {}) {
   if (!url) {
     throw new Error('universalFetch: url обязателен');
@@ -1054,7 +1007,8 @@ export async function universalFetch(url, options = {}) {
     : UNIVERSAL_RETRIES;
   const fullUrl = buildUrl(url, options.query);
 
-  // В APK используем нативный CapacitorHttp, в браузере — fetch.
+  // В APK используем нативный CapacitorHttp (с защитой от неготового моста),
+  // в браузере — сразу fetch, без холостых попыток.
   const useNative = isCapacitorHttpAvailable() && options.native !== false;
 
   let attempt = 0;
@@ -1099,18 +1053,8 @@ export async function universalFetch(url, options = {}) {
    6. Тройной гарантированный экспорт файлов (Android WebView)
    ========================================================================= */
 
-/** Папка публичных экспортов в Documents. */
 const EXPORT_DIR = 'MindForge';
 
-/**
- * Тройной гарантированный экспорт файла:
- *   1) Capacitor Filesystem — запись в публичную папку Documents/MindForge/
- *      с выводом точного пути;
- *   2) системный navigator.share с объектом File;
- *   3) фоллбэк-скачивание через <a download>.
- *
- * Возвращает { ok, method, uri?, canceled? }.
- */
 export async function exportFileReliably(filename, content, mimeType = 'text/plain') {
   const safeName = String(filename || 'mindforge-export.txt').replace(/[\\/:*?"<>|]/g, '_');
   const data = String(content ?? '');
@@ -1120,7 +1064,6 @@ export async function exportFileReliably(filename, content, mimeType = 'text/pla
     try {
       const fs = window.Capacitor.Plugins.Filesystem;
 
-      // Создаём папку (игнорируем «уже существует»)
       try {
         await fs.mkdir({
           path: EXPORT_DIR,
@@ -1157,7 +1100,6 @@ export async function exportFileReliably(filename, content, mimeType = 'text/pla
         path: `Documents/${EXPORT_DIR}/${safeName}`
       };
     } catch (error) {
-      // Плагин есть, но запись не удалась (нет разрешения и т.п.) — идём дальше
       console.warn('[MindForge net] Filesystem export failed:', error);
     }
   }
@@ -1212,8 +1154,6 @@ let appPluginListenerPromise = null;
 let popstateHandler = null;
 
 function dispatchBackEvent() {
-  // Обработчики вызываются от самого свежего к самому старому;
-  // первый вернувший true («событие обработано») останавливает цепочку.
   for (let i = backStack.length - 1; i >= 0; i -= 1) {
     try {
       if (backStack[i]() === true) {
@@ -1230,7 +1170,6 @@ function ensureBackListener() {
   const capacitor = hasWindow() ? window.Capacitor : null;
   const appPlugin = capacitor && capacitor.Plugins && capacitor.Plugins.App;
 
-  // Нативная кнопка «Назад» Android
   if (appPlugin && typeof appPlugin.addListener === 'function' && !appPluginListenerPromise) {
     appPluginListenerPromise = appPlugin
       .addListener('backButton', () => {
@@ -1241,7 +1180,6 @@ function ensureBackListener() {
       });
   }
 
-  // Браузерный фоллбэк: ловушка history (pushState + popstate)
   if (!popstateHandler) {
     try {
       history.pushState({ mfBackTrap: true }, '');
@@ -1252,8 +1190,6 @@ function ensureBackListener() {
     popstateHandler = () => {
       const consumed = dispatchBackEvent();
       if (consumed) {
-        // Возвращаем ловушку на место, чтобы следующий «Назад»
-        // снова попал в наши обработчики
         try {
           history.pushState({ mfBackTrap: true }, '');
         } catch {
@@ -1266,11 +1202,6 @@ function ensureBackListener() {
   }
 }
 
-/**
- * Регистрация обработчика системной кнопки/жеста «Назад» Android.
- * handler: функция, возвращающая true, если событие обработано
- * (например, закрыла модальное окно). Возвращает функцию отмены регистрации.
- */
 export function registerBackHandler(handler) {
   if (typeof handler !== 'function') {
     throw new Error('registerBackHandler: handler должен быть функцией');
