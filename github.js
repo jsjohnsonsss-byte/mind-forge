@@ -5,12 +5,15 @@
    • Чтение файлов и веток со статусами 404 И 409 («Git Repository is empty»)
      без критических исключений.
    • Двухрежимный коммиттер: первый коммит в пустой репозиторий — через
-     PUT /contents/{path}; коммиты из 2+ файлов — атомарно через Git Trees API
-     (создание/обновление и удаление при content: null).
-   • Полный захват улик упавшей сборки для Доктора (fetchFullFailureEvidence):
-     упавшие шаги, все аннотации ошибок, workflows/*.yml, package.json и
-     ZIP-логи run'а с распаковкой DEFLATE (DecompressionStream).
-   • Генератор «Книги проекта / Мастер-Архива» PROJECT_CODEX.md.
+     PUT /contents/{path}; коммиты из 2+ файлов — атомарно через Git Trees API.
+   • ЖИВАЯ КАРТА ПРОЕКТА: scanProjectGraph извлекает экспорты/классы/функции/
+     window.* и реальные связи (import from, <script src>, <link href>),
+     validateImportsAndLinks выполняет pre-commit проверку связей и ищет
+     «сирот» после рефакторинга, updateArchitectureGraph обновляет блок
+     карты зависимостей в ARCHITECTURE.md без упоминания удалённых файлов.
+   • Фоновый наблюдатель сборок GitHub Actions: экономичный поллинг
+     каждые 12 секунд с паузой при сворачивании (visibilitychange).
+   • Полный захват улик упавшей сборки и генератор PROJECT_CODEX.md.
    ========================================================================= */
 
 import { universalFetch } from './net.js';
@@ -19,6 +22,13 @@ export const GITHUB_API_ROOT = 'https://api.github.com';
 export const MEMORY_FILE_NAMES = Object.freeze(['ARCHITECTURE.md', 'DEVLOG.md', '.ai-rules.md']);
 export const MAX_EVIDENCE_CHARS = 20000;
 export const MAX_CODEX_FILE_BYTES = 400000;
+
+/** Интервал проверки сборки GitHub Actions (12 секунд). */
+export const BUILD_WATCH_INTERVAL_MS = 12000;
+
+/** Маркеры блока живой карты зависимостей в ARCHITECTURE.md. */
+export const GRAPH_BLOCK_START = '<!-- MF-GRAPH:START -->';
+export const GRAPH_BLOCK_END = '<!-- MF-GRAPH:END -->';
 
 /** Ошибка GitHub-модуля с HTTP-статусом и телом ответа. */
 export class GitHubError extends Error {
@@ -184,7 +194,7 @@ export function defaultArchitectureTemplate(projectName = '') {
     `# 🏗 ARCHITECTURE.md — ${projectName || 'Проект MindForge'}`,
     '',
     '> Память проекта: архитектура, структура файлов и описания модулей.',
-    '> Дерево файлов ниже обновляется автоматически и не затирает описания.',
+    '> Дерево файлов и карта зависимостей обновляются автоматически.',
     '',
     '## 📌 Описание модулей',
     '',
@@ -198,7 +208,7 @@ export const CLEAN_PROJECT_FILES = Object.freeze({
   'ARCHITECTURE.md': [
     '# 🏗 ARCHITECTURE.md — новый проект',
     '',
-    '> Память проекта после полного сброса. Дерево файлов обновляется автоматически.',
+    '> Память проекта после полного сброса. Дерево файлов и карта зависимостей обновляются автоматически.',
     '',
     '## 📌 Описание модулей',
     '',
@@ -231,22 +241,16 @@ export function cleanLogText(text) {
   if (!text) return '';
   let out = String(text);
 
-  // ANSI-последовательности (цвета, курсор)
   out = out.replace(/\u001b$$[0-9;?]*[ -/]*[@-~]/g, '');
   out = out.replace(/\u001b$$[^\u0007]*\u0007/g, '');
-
-  // Управляющие символы кроме \n и \t
   out = out.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
-
-  // Нормализация переводов строк
   out = out.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
   return out;
 }
 
 /**
- * Последние maxChars символов реального вывода консоли ВОКРУГ ошибки:
- * если маркер ошибки оказался за пределами «хвоста», окно сдвигается к нему.
+ * Последние maxChars символов реального вывода консоли ВОКРУГ ошибки.
  */
 export function extractErrorWindow(text, maxChars = MAX_EVIDENCE_CHARS) {
   const cleaned = cleanLogText(text);
@@ -335,7 +339,7 @@ export async function unpackZipEntries(arrayBuffer) {
 
   const results = [];
   for (const entry of central) {
-    if (entry.name.endsWith('/')) continue; // директория
+    if (entry.name.endsWith('/')) continue;
     if (entry.compressedSize === 0 && entry.uncompressedSize === 0) continue;
 
     const local = entry.localHeaderOffset;
@@ -352,7 +356,7 @@ export async function unpackZipEntries(arrayBuffer) {
     } else if (entry.method === 8) {
       data = await inflateRaw(compressed);
     } else {
-      continue; // неподдерживаемый метод сжатия
+      continue;
     }
 
     const text = new TextDecoder('utf-8', { fatal: false }).decode(data);
@@ -586,7 +590,452 @@ export function composeProjectCodex({
 }
 
 /* =========================================================================
-   8. GitHub-клиент
+   8. Живая карта проекта: сканер кода и связи
+   -------------------------------------------------------------------------
+   scanProjectGraph(filesMap) пробегает по всем актуальным .html и .js файлам
+   репозитория (строго исключая удалённые — их просто нет в filesMap),
+   извлекает реальные экспорты/классы/функции/window.* и реальные связи.
+   ========================================================================= */
+
+/** Разрешение спецификатора модуля относительно файла-импортёра. */
+export function resolveModuleSpecifier(fromPath, specifier) {
+  const spec = String(specifier || '').trim();
+  if (!spec) return null;
+
+  // Внешние и служебные ресурсы — не наши зависимости
+  if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) return null; // http:, data:, blob:
+  if (spec.startsWith('//')) return null;
+
+  const clean = spec.split('?')[0].split('#')[0];
+  if (!clean) return null;
+
+  // Абсолютный путь от корня репозитория
+  if (clean.startsWith('/')) {
+    return clean.replace(/^\/+/, '') || null;
+  }
+
+  // Bare-спецификатор (npm-пакет) — вне области vanilla-проекта
+  if (!clean.startsWith('.')) return null;
+
+  const dir = fromPath && fromPath.includes('/')
+    ? fromPath.split('/').slice(0, -1)
+    : [];
+
+  const segments = [...dir];
+  for (const part of clean.split('/')) {
+    if (part === '.' || part === '') continue;
+    if (part === '..') {
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+
+  return segments.join('/') || null;
+}
+
+function extractMatches(content, regex, limit = 40) {
+  const results = [];
+  let match;
+  const re = new RegExp(regex.source, regex.flags);
+  while ((match = re.exec(content))) {
+    const value = (match[1] || '').trim();
+    if (value && !results.includes(value)) {
+      results.push(value);
+      if (results.length >= limit) break;
+    }
+  }
+  return results;
+}
+
+/**
+ * Локальный сканер кода: строит живую карту проекта.
+ * filesMap: { path: content } — только актуальные файлы (удалённые отсутствуют).
+ * Возвращает { files, edges, generatedAt }.
+ */
+export function scanProjectGraph(filesMap) {
+  const map = filesMap && typeof filesMap === 'object' ? filesMap : {};
+  const paths = Object.keys(map).filter(
+    (path) => /\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)
+  );
+
+  const files = [];
+  const edges = [];
+  const edgeKeys = new Set();
+
+  const addEdge = (from, to, kind) => {
+    if (!to) return;
+    const key = `${from}|${to}|${kind}`;
+    if (edgeKeys.has(key)) return;
+    edgeKeys.add(key);
+    edges.push({ from, to, kind });
+  };
+
+  for (const path of paths) {
+    const content = String(map[path] ?? '');
+
+    const info = {
+      path,
+      lines: content.split('\n').length,
+      exports: [],
+      classes: [],
+      functions: [],
+      windowGlobals: [],
+      imports: [],
+      scriptSrcs: [],
+      linkHrefs: []
+    };
+
+    // Экспорты: export function/class/const, export { ... }, export default
+    for (const name of extractMatches(content, /export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/g)) {
+      if (!info.exports.includes(name)) info.exports.push(name);
+    }
+    for (const name of extractMatches(content, /export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
+      if (!info.exports.includes(name)) info.exports.push(name);
+    }
+
+    const listRe = /export\s*\{([^}]*)\}/g;
+    let listMatch;
+    while ((listMatch = listRe.exec(content))) {
+      for (const part of listMatch[1].split(',')) {
+        const name = part.trim().split(/\s+as\s+/).pop().trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(name) && !info.exports.includes(name)) {
+          info.exports.push(name);
+        }
+      }
+    }
+
+    // Классы и функции (включая нестатические объявления)
+    info.classes = extractMatches(content, /(?:^|[^\w$.])class\s+([A-Za-z_$][\w$]*)/g);
+    info.functions = extractMatches(
+      content,
+      /(?:^|[^\w$.])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g
+    );
+
+    // window.* — глобальные точки входа (ванильные скрипты без модулей)
+    info.windowGlobals = extractMatches(content, /window\.([A-Za-z_$][\w$]*)\s*=/g, 20);
+
+    // Импорты: статические и динамические
+    info.imports = [
+      ...extractMatches(content, /import\s+(?:[\w*{},\s$]+?\s+from\s+)?["']([^"']+)["']/g),
+      ...extractMatches(content, /\bimport\s*$\s*["']([^"']+)["']\s*$/g)
+    ];
+    info.imports = [...new Set(info.imports)];
+
+    // Связи HTML: <script src> и <link href>
+    info.scriptSrcs = extractMatches(
+      content,
+      /<script[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi
+    );
+    info.linkHrefs = extractMatches(
+      content,
+      /<link[^>]*\bhref\s*=\s*["']([^"']+)["']/gi
+    );
+
+    files.push(info);
+
+    // Рёбра графа
+    for (const spec of info.imports) {
+      const target = resolveModuleSpecifier(path, spec);
+      if (target) addEdge(path, target, 'import');
+    }
+    for (const spec of info.scriptSrcs) {
+      const target = resolveModuleSpecifier(path, spec);
+      if (target) addEdge(path, target, 'script');
+    }
+    for (const spec of info.linkHrefs) {
+      const target = resolveModuleSpecifier(path, spec);
+      if (target) addEdge(path, target, 'style');
+    }
+  }
+
+  files.sort((a, b) => String(a.path).localeCompare(String(b.path), 'en'));
+
+  return {
+    files,
+    edges,
+    generatedAt: new Date().toISOString()
+  };
+}
+
+/** Текстовое представление карты зависимостей для ARCHITECTURE.md. */
+export function formatGraphSection(graph) {
+  const files = (graph && graph.files) || [];
+  const edges = (graph && graph.edges) || [];
+
+  const bySource = new Map();
+  for (const edge of edges) {
+    if (!bySource.has(edge.from)) bySource.set(edge.from, []);
+    bySource.get(edge.from).push(edge);
+  }
+
+  const lines = [];
+  lines.push('```text');
+  for (const file of files) {
+    lines.push(`📄 ${file.path} (${file.lines} стр.)`);
+    if (file.exports.length) {
+      const shown = file.exports.slice(0, 12).join(', ');
+      lines.push(`   экспорт: ${shown}${file.exports.length > 12 ? ' …' : ''}`);
+    }
+    if (file.classes.length) {
+      lines.push(`   классы: ${file.classes.join(', ')}`);
+    }
+    if (file.windowGlobals.length) {
+      lines.push(`   window: ${file.windowGlobals.join(', ')}`);
+    }
+    const outs = bySource.get(file.path) || [];
+    if (outs.length) {
+      lines.push(`   связи → ${outs.map((edge) => `${edge.to} [${edge.kind}]`).join(', ')}`);
+    }
+    lines.push('');
+  }
+  if (!files.length) {
+    lines.push('(файлы кода не найдены)');
+  }
+  lines.push('```');
+  lines.push(`_Сгенерировано автоматически: ${new Date().toISOString().slice(0, 16).replace('T', ' ')} — только актуальные файлы._`);
+  return lines.join('\n');
+}
+
+/**
+ * Обновление блока живой карты зависимостей в ARCHITECTURE.md.
+ * Заменяется только служебный блок между маркерами MF-GRAPH —
+ * текстовые описания модулей не затрагиваются.
+ */
+export function updateArchitectureGraph(content, graph) {
+  const source = String(content ?? '');
+  const block = [GRAPH_BLOCK_START, formatGraphSection(graph), GRAPH_BLOCK_END].join('\n');
+
+  const startIndex = source.indexOf(GRAPH_BLOCK_START);
+  if (startIndex !== -1) {
+    const endIndex = source.indexOf(GRAPH_BLOCK_END, startIndex);
+    if (endIndex !== -1) {
+      return source.slice(0, startIndex) + block + source.slice(endIndex + GRAPH_BLOCK_END.length);
+    }
+    return source.slice(0, startIndex) + block;
+  }
+
+  const treeStart = source.indexOf(TREE_BLOCK_START);
+  if (treeStart !== -1) {
+    const heading = '## 🕸 Карта зависимостей\n\n';
+    return `${source.slice(0, treeStart)}${heading}${block}\n\n${source.slice(treeStart)}`;
+  }
+
+  const trimmed = source.replace(/\s+$/, '');
+  return `${trimmed}${trimmed ? '\n\n' : ''}## 🕸 Карта зависимостей\n\n${block}\n`;
+}
+
+/**
+ * Pre-commit Проверка связей: перед пушем в GitHub убеждается, что все
+ * импорты и <script src="..."> ведут на реально существующие файлы
+ * (в репозитории после коммита), и предупреждает о «сиротах» — старых
+ * файлах, на которые после рефакторинга никто не ссылается.
+ *
+ * upcomingFiles: [{ path, content }] или { path: content }; content === null
+ * означает удаление файла.
+ * repoPaths: текущие пути репозитория (до коммита).
+ * options.repoFilesMap: { path: content } текущих .html/.js — для полного
+ * анализа сирот (если не передана, сироты не вычисляются).
+ */
+export function validateImportsAndLinks(upcomingFiles, repoPaths = [], options = {}) {
+  const entries = [];
+  const pushEntry = (path, content) => {
+    if (path) entries.push({ path: String(path), content });
+  };
+
+  if (Array.isArray(upcomingFiles)) {
+    for (const file of upcomingFiles) {
+      if (file && file.path) pushEntry(file.path, file.content);
+    }
+  } else if (upcomingFiles && typeof upcomingFiles === 'object') {
+    for (const [path, content] of Object.entries(upcomingFiles)) {
+      pushEntry(path, content);
+    }
+  }
+
+  const deletions = new Set(
+    entries.filter((entry) => entry.content === null).map((entry) => entry.path)
+  );
+  const written = entries.filter(
+    (entry) => entry.content !== null && typeof entry.content === 'string'
+  );
+
+  // Множество путей, существующих ПОСЛЕ коммита
+  const afterCommit = new Set();
+  for (const path of repoPaths || []) {
+    if (!deletions.has(path)) afterCommit.add(path);
+  }
+  for (const entry of written) afterCommit.add(entry.path);
+
+  // Карта содержимого для сканирования: новые файлы + текущие .html/.js
+  const scanMap = {};
+  for (const entry of written) scanMap[entry.path] = entry.content;
+
+  const repoFilesMap =
+    options.repoFilesMap && typeof options.repoFilesMap === 'object'
+      ? options.repoFilesMap
+      : null;
+  if (repoFilesMap) {
+    for (const [path, content] of Object.entries(repoFilesMap)) {
+      if (!deletions.has(path) && !(path in scanMap) && typeof content === 'string') {
+        scanMap[path] = content;
+      }
+    }
+  }
+
+  const graph = scanProjectGraph(scanMap);
+
+  // 1. Оборванные связи: цель импорта/script/link не существует после коммита
+  const broken = [];
+  for (const edge of graph.edges) {
+    if (!afterCommit.has(edge.to)) {
+      broken.push({ file: edge.from, target: edge.to, kind: edge.kind });
+    }
+  }
+
+  // 2. Сироты: существующие .js, на которые никто не ссылается.
+  //    Вычисляются только при наличии полной карты репозитория.
+  const referenced = new Set(graph.edges.map((edge) => edge.to));
+  const entryScriptNames = new Set(['sw.js', 'service-worker.js', 'serviceWorker.js']);
+  const orphans = [];
+
+  if (repoFilesMap) {
+    for (const path of afterCommit) {
+      if (!/\.m?js$/i.test(path)) continue;
+      if (entryScriptNames.has(path.split('/').pop())) continue;
+      if (referenced.has(path)) continue;
+      if (written.some((entry) => entry.path === path)) continue;
+      orphans.push(path);
+    }
+  }
+
+  return {
+    ok: broken.length === 0,
+    broken,
+    orphans,
+    checkedCount: graph.files.length,
+    orphanDetection: Boolean(repoFilesMap)
+  };
+}
+
+/* =========================================================================
+   9. Фоновый наблюдатель сборок GitHub Actions
+   -------------------------------------------------------------------------
+   Экономичный поллинг каждые 12 секунд; ставится на паузу при сворачивании
+   приложения (visibilitychange) и проверяет сразу при возврате.
+   ========================================================================= */
+
+export function createBuildWatcher(client, options = {}) {
+  const intervalMs =
+    Number.isFinite(Number(options.intervalMs)) && Number(options.intervalMs) > 0
+      ? Number(options.intervalMs)
+      : BUILD_WATCH_INTERVAL_MS;
+
+  const branch = options.branch || (client && client.branch) || 'main';
+
+  let timer = null;
+  let active = false;
+  let lastKey = null;
+
+  const safeCall = (fn, ...args) => {
+    if (typeof fn !== 'function') return;
+    try {
+      fn(...args);
+    } catch (error) {
+      console.error('[MindForge github] ошибка колбэка наблюдателя', error);
+    }
+  };
+
+  async function fetchLatestRun() {
+    const runs = await client.listWorkflowRuns({ perPage: 1, branch });
+    return (runs && runs[0]) || null;
+  }
+
+  function emit(run) {
+    if (run.status === 'completed') {
+      if (run.conclusion === 'success') {
+        safeCall(options.onSuccess, run);
+      } else if (run.conclusion === 'failure' || run.conclusion === 'cancelled') {
+        safeCall(options.onFailure, run);
+      } else {
+        safeCall(options.onProgress, run);
+      }
+    } else {
+      safeCall(options.onProgress, run);
+    }
+  }
+
+  /** Одноразовая проверка статуса последнего запуска (без ожидания интервала). */
+  async function checkNow() {
+    let run = null;
+    try {
+      run = await fetchLatestRun();
+    } catch (error) {
+      safeCall(options.onError, error);
+      return null;
+    }
+
+    if (!run) return null;
+
+    const key = `${run.id}:${run.status}:${run.conclusion || ''}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      emit(run);
+    }
+    return run;
+  }
+
+  function pause() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function resume(immediate = false) {
+    if (!active) return;
+    if (!timer) {
+      timer = setInterval(() => {
+        checkNow().catch(() => {});
+      }, intervalMs);
+    }
+    if (immediate) {
+      checkNow().catch(() => {});
+    }
+  }
+
+  function handleVisibility() {
+    if (typeof document === 'undefined') return;
+    if (document.hidden) {
+      pause();
+    } else {
+      resume(true);
+    }
+  }
+
+  function start() {
+    if (active) return;
+    active = true;
+    resume(true);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibility);
+    }
+  }
+
+  function stop() {
+    active = false;
+    pause();
+    lastKey = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    }
+  }
+
+  return { start, stop, pause, resume, checkNow };
+}
+
+/* =========================================================================
+   10. GitHub-клиент
    ========================================================================= */
 
 function normalizeEntryPath(path) {
@@ -1132,331 +1581,36 @@ export function createGitHubClient(config = {}) {
     return { content: updated, commit };
   }
 
-  /* ---------- Workflow runs ---------- */
+  /**
+   * Полная пересборка карты проекта в ARCHITECTURE.md:
+   * читает все актуальные .html/.js файлы репозитория, строит живую карту
+   * зависимостей и дерево файлов, затем коммитит обновлённый документ.
+   */
+  async function rebuildArchitectureMap(options = {}) {
+    const paths = await listAllPaths();
 
-  async function listWorkflowRuns(options = {}) {
-    const query = { per_page: options.perPage || 20 };
-    if (options.status) query.status = options.status;
-    if (options.branch) query.branch = options.branch;
-    if (options.event) query.event = options.event;
-
-    const resp = await request(`/repos/${owner}/${repo}/actions/runs`, { query });
-    if (isEmptyRepoResponse(resp)) return [];
-    if (!resp.ok) {
-      if (resp.status === 403) return []; // Actions отключены для репозитория
-      throw new GitHubError(
-        `Не удалось получить запуски workflow: HTTP ${resp.status}`,
-        resp.status,
-        resp.data
-      );
-    }
-    return (resp.data && resp.data.workflow_runs) || [];
-  }
-
-  /* ---------- Полный захват улик упавшей сборки ---------- */
-
-  async function fetchFullFailureEvidence(options = {}) {
-    const evidence = {
-      ok: false,
-      generatedAt: new Date().toISOString(),
-      repo: `${owner}/${repo}`,
-      branch,
-      run: null,
-      failedJobs: [],
-      annotations: [],
-      workflowFiles: {},
-      packageJson: null,
-      logs: {},
-      combinedLog: '',
-      truncated: false,
-      notes: [],
-      reason: ''
-    };
-
-    // 1. Находим упавший запуск
-    let run = null;
-    if (options.runId) {
-      const runResp = await request(`/repos/${owner}/${repo}/actions/runs/${options.runId}`);
-      if (runResp.ok) run = runResp.data;
-    }
-    if (!run) {
-      const failedRuns = await listWorkflowRuns({ status: 'failure', perPage: 10 });
-      run = failedRuns[0] || null;
-    }
-    if (!run) {
-      const anyRuns = await listWorkflowRuns({ perPage: 10 });
-      run = anyRuns[0] || null;
-    }
-    if (!run) {
-      evidence.reason = 'В репозитории нет запусков workflow';
-      return evidence;
-    }
-
-    evidence.run = {
-      id: run.id,
-      name: run.name || 'workflow',
-      workflowName: run.workflow_name || '',
-      status: run.status,
-      conclusion: run.conclusion,
-      htmlUrl: run.html_url || '',
-      createdAt: run.created_at || '',
-      headBranch: run.head_branch || '',
-      headSha: run.head_sha || '',
-      displayTitle: run.display_title || ''
-    };
-
-    // 2. Jobs запуска и упавшие шаги
-    const jobsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/jobs`, {
-      query: { per_page: 100 }
-    });
-    const jobs = jobsResp.ok && jobsResp.data && Array.isArray(jobsResp.data.jobs)
-      ? jobsResp.data.jobs
-      : [];
-
-    const failedJobs = jobs.filter(
-      (job) => job.conclusion === 'failure' || job.conclusion === 'cancelled'
-    );
-    const targetJobs = failedJobs.length ? failedJobs : jobs;
-
-    for (const job of targetJobs) {
-      const failedSteps = (job.steps || [])
-        .filter((step) => step.conclusion === 'failure')
-        .map((step) => ({
-          number: step.number,
-          name: step.name,
-          conclusion: step.conclusion,
-          startedAt: step.started_at || '',
-          completedAt: step.completed_at || ''
-        }));
-
-      let annotations = [];
-      if (job.id) {
-        try {
-          const annResp = await request(
-            `/repos/${owner}/${repo}/check-runs/${job.id}/annotations`,
-            { query: { per_page: 100 } }
-          );
-          if (annResp.ok && Array.isArray(annResp.data)) {
-            annotations = annResp.data.map((ann) => ({
-              level: ann.annotation_level || 'failure',
-              message: ann.message || '',
-              title: ann.title || '',
-              path: ann.path || '',
-              startLine: ann.start_line || null,
-              endLine: ann.end_line || null
-            }));
-          }
-        } catch {
-          annotations = [];
-        }
-      }
-
-      for (const ann of annotations) {
-        evidence.annotations.push({ ...ann, job: job.name });
-      }
-
-      evidence.failedJobs.push({
-        id: job.id,
-        name: job.name || `job-${job.id}`,
-        conclusion: job.conclusion,
-        htmlUrl: job.html_url || '',
-        failedSteps,
-        annotations
-      });
-    }
-
-    // 3. Содержимое workflows и package.json
-    try {
-      const paths = await listAllPaths();
-      const workflowPaths = paths.filter(
-        (path) => path.startsWith('.github/workflows/') && /\.ya?ml$/i.test(path)
-      );
-      for (const workflowPath of workflowPaths) {
-        const file = await getFile(workflowPath);
-        if (file) evidence.workflowFiles[workflowPath] = file.content;
-      }
-      const packageFile = await getFile('package.json');
-      evidence.packageJson = packageFile ? packageFile.content : null;
-    } catch (error) {
-      evidence.notes.push(`Не удалось прочитать файлы проекта: ${error.message}`);
-    }
-
-    // 4. ZIP-логи запуска
-    let zipEntries = null;
-    try {
-      const logsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/logs`, {
-        responseType: 'arraybuffer',
-        timeout: 120000,
-        retries: 1
-      });
-
-      if (logsResp.ok && logsResp.data) {
-        const bytes = new Uint8Array(logsResp.data);
-        if (bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
-          zipEntries = await unpackZipEntries(logsResp.data);
-        } else {
-          // Сервис вернул обычный текст вместо ZIP
-          const text = new TextDecoder('utf-8').decode(bytes);
-          if (text) evidence.logs.run = extractErrorWindow(text, MAX_EVIDENCE_CHARS);
-        }
-      } else {
-        evidence.notes.push(`ZIP-логи недоступны (HTTP ${logsResp.status})`);
-      }
-    } catch (error) {
-      evidence.notes.push(`Не удалось распаковать ZIP-логи: ${error.message}`);
-    }
-
-    // 5. Распределяем логи по упавшим job'ам
-    if (zipEntries && zipEntries.length) {
-      const folderMap = new Map();
-      for (const entry of zipEntries) {
-        const parts = entry.name.split('/');
-        const folder = parts.length > 1 ? parts[0] : '';
-        const key = normalizeLogKey(folder);
-        if (!folderMap.has(key)) folderMap.set(key, []);
-        folderMap.get(key).push(entry);
-      }
-
-      for (const job of evidence.failedJobs) {
-        const key = normalizeLogKey(job.name);
-        let entriesForJob = folderMap.get(key);
-        if (!entriesForJob || !entriesForJob.length) {
-          const all = [];
-          for (const list of folderMap.values()) all.push(...list);
-          entriesForJob = all;
-        }
-        entriesForJob = [...entriesForJob].sort((a, b) => a.name.localeCompare(b.name, 'en'));
-        const raw = entriesForJob.map((entry) => entry.text).join('\n');
-        if (raw) {
-          const windowed = extractErrorWindow(raw, MAX_EVIDENCE_CHARS);
-          evidence.logs[job.name] = windowed;
-          if (windowed.length >= MAX_EVIDENCE_CHARS) evidence.truncated = true;
-        }
+    const filesMap = {};
+    for (const path of paths) {
+      if (
+        /\.(?:html?|js|mjs)$/i.test(path) &&
+        !isIgnoredPath(path) &&
+        isTextFilePath(path)
+      ) {
+        const file = await getFile(path);
+        if (file) filesMap[path] = file.content;
       }
     }
 
-    // 6. Резервный путь: прямой текстовый лог каждого job
-    if (!Object.keys(evidence.logs).length) {
-      for (const job of evidence.failedJobs) {
-        if (!job.id) continue;
-        try {
-          const jobLogResp = await request(
-            `/repos/${owner}/${repo}/actions/jobs/${job.id}/logs`,
-            { responseType: 'text', timeout: 120000, retries: 1 }
-          );
-          if (jobLogResp.ok && typeof jobLogResp.data === 'string' && jobLogResp.data) {
-            evidence.logs[job.name] = extractErrorWindow(jobLogResp.data, MAX_EVIDENCE_CHARS);
-            evidence.truncated = evidence.truncated || jobLogResp.data.length > MAX_EVIDENCE_CHARS;
-          }
-        } catch {
-          evidence.notes.push(`Лог job «${job.name}» недоступен`);
-        }
-      }
-    }
+    const graph = scanProjectGraph(filesMap);
 
-    // 7. Итоговый сводный лог
-    evidence.combinedLog = Object.entries(evidence.logs)
-      .map(([name, text]) => `===== JOB: ${name} =====\n${text}`)
-      .join('\n\n');
+    const existing = await getFile('ARCHITECTURE.md');
+    let content = existing ? existing.content : defaultArchitectureTemplate();
+    content = updateArchitectureTree(content, paths);
+    content = updateArchitectureGraph(content, graph);
 
-    evidence.ok = true;
-    return evidence;
-  }
-
-  function normalizeLogKey(name) {
-    return String(name || '')
-      .toLowerCase()
-      .replace(/[^a-zа-я0-9]+/gi, '');
-  }
-
-  /* ---------- Генератор «Книги проекта» ---------- */
-
-  async function buildProjectCodex(project, memoryFiles = null) {
-    const memory = memoryFiles || await getMemoryFiles();
-
-    const paths = [];
-    const items = [];
-
-    const headSha = await getHeadSha();
-    if (headSha) {
-      const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${headSha}`);
-      if (commitResp.ok && commitResp.data && commitResp.data.tree) {
-        const tree = await getTree(commitResp.data.tree.sha);
-        if (tree && Array.isArray(tree.tree)) {
-          for (const item of tree.tree) {
-            if (item.type === 'blob') {
-              paths.push(item.path);
-              items.push(item);
-            }
-          }
-        }
-      }
-    }
-
-    const files = {};
-    const skipped = [];
-    const textItems = items.filter(
-      (item) => isTextFilePath(item.path) && !isIgnoredPath(item.path)
+    const commit = await commitEntries(
+      [{ path: 'ARCHITECTURE.md', content }],
+      options.message || 'MindForge: пересборка живой карты проекта'
     );
 
-    for (const item of textItems) {
-      if (Number(item.size) > MAX_CODEX_FILE_BYTES) {
-        skipped.push({ path: item.path, reason: `файл больше ${MAX_CODEX_FILE_BYTES} байт` });
-        continue;
-      }
-      let content = null;
-      try {
-        const file = await getFile(item.path);
-        if (file) {
-          content = file.content;
-        } else if (item.sha) {
-          const blob = await getBlobContent(item.sha);
-          if (blob !== null) content = blob;
-        }
-      } catch (error) {
-        skipped.push({ path: item.path, reason: error.message });
-        continue;
-      }
-      if (content === null) {
-        skipped.push({ path: item.path, reason: 'не удалось прочитать содержимое' });
-        continue;
-      }
-      files[item.path] = content;
-    }
-
-    return composeProjectCodex({
-      project,
-      paths,
-      files,
-      memory,
-      skipped,
-      generatedAt: new Date().toISOString()
-    });
-  }
-
-  /* ---------- Публичный API клиента ---------- */
-  return {
-    owner,
-    repo,
-    branch,
-    request,
-    getCommitSha,
-    getHeadSha,
-    tryHead,
-    getFile,
-    getFileSha,
-    getMemoryFiles,
-    getBlobContent,
-    listAllPaths,
-    getTree,
-    checkAccess,
-    commitEntries,
-    rollbackToSnapshot,
-    deleteMultipleFiles,
-    resetProjectToClean,
-    updateArchitectureFile,
-    listWorkflowRuns,
-    fetchFullFailureEvidence,
-    buildProjectCodex
-  };
-}
+    return { graph
