@@ -2139,3 +2139,6 @@ export async function appendSystemNote(text) {
 export function onPanelUpdated() {
   refreshAll();
 }
+
+
+window.MindForge.__chatGetState = getChatState;
