@@ -1,14 +1,8 @@
 /* =========================================================================
    MindForge — styles.css
-   Тёмная OLED-тема (#0B0D12). Жёсткий вертикальный Flex-каркас экрана чата:
-   шапка → панель управления чатом → лента сообщений → зона ввода → навигация.
-   Ни одна панель физически не перекрывает ленту сообщений; клавиатура
-   (visualViewport) не заезжает на сообщения благодаря flex-раскладке.
+   Тёмная OLED-тема (#0B0D12). Жёсткий вертикальный Flex-каркас экрана чата.
    ========================================================================= */
 
-/* =========================================================================
-   1. Переменные темы
-   ========================================================================= */
 :root {
   --bg: #0B0D12;
   --bg-elevated: #0E1117;
@@ -39,9 +33,6 @@
   --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, "Roboto Mono", monospace;
 }
 
-/* =========================================================================
-   2. Базовый сброс и каркас
-   ========================================================================= */
 *,
 *::before,
 *::after {
@@ -110,7 +101,6 @@ img {
   outline-offset: 1px;
 }
 
-/* Главный каркас приложения — жёсткий вертикальный Flex */
 #app-shell {
   display: flex;
   flex-direction: column;
@@ -119,7 +109,6 @@ img {
   background: var(--bg);
 }
 
-/* Любой «вид» (экран) — вертикальный Flex-контейнер */
 .view {
   flex: 1 1 auto;
   min-height: 0;
@@ -133,9 +122,6 @@ img {
   min-height: 0;
 }
 
-/* =========================================================================
-   3. Утилиты
-   ========================================================================= */
 .visually-hidden {
   position: absolute !important;
   width: 1px;
@@ -148,7 +134,6 @@ img {
   border: 0;
 }
 
-/* Универсальная кнопка */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -227,7 +212,6 @@ img {
   font-size: 12px;
 }
 
-/* Круглая иконка-кнопка */
 .icon-btn {
   flex: 0 0 auto;
   display: inline-flex;
@@ -248,9 +232,6 @@ img {
   transform: scale(0.94);
 }
 
-/* =========================================================================
-   4. Вертикальные формы (строго column + gap: 6px)
-   ========================================================================= */
 .v-form {
   display: flex;
   flex-direction: column;
@@ -313,9 +294,6 @@ img {
   color: var(--text-2);
 }
 
-/* =========================================================================
-   5. Шапка приложения
-   ========================================================================= */
 .app-header {
   position: sticky;
   top: 0;
@@ -381,7 +359,6 @@ img {
   border-color: rgba(139, 92, 246, 0.4);
 }
 
-/* Переключатель ветки main / dev */
 .branch-switch-btn {
   flex: 0 0 auto;
   padding: 3px 8px;
@@ -413,9 +390,6 @@ img {
   font-size: 15px;
 }
 
-/* =========================================================================
-   6. Панель управления активным чатом
-   ========================================================================= */
 .chat-control-panel {
   position: relative;
   flex: 0 0 auto;
@@ -488,7 +462,6 @@ img {
   border-color: var(--accent);
 }
 
-/* Всплывающее меню режима «Новый чат» */
 .popover-menu {
   position: absolute;
   top: calc(100% + 4px);
@@ -517,9 +490,6 @@ img {
   background: var(--surface-3);
 }
 
-/* =========================================================================
-   7. Панель улик Доктора
-   ========================================================================= */
 .doctor-panel {
   flex: 0 0 auto;
   display: flex;
@@ -602,9 +572,6 @@ img {
   color: #C9C0FF;
 }
 
-/* =========================================================================
-   8. Лента сообщений
-   ========================================================================= */
 .feed-wrap {
   position: relative;
   flex: 1 1 auto;
@@ -621,11 +588,10 @@ img {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 8px 6px 10px; /* боковые отступы ≤ 8px — лента на всю ширину */
+  padding: 8px 6px 10px;
   scroll-behavior: smooth;
 }
 
-/* Приветственная карточка */
 .welcome-card {
   margin: auto;
   max-width: 420px;
@@ -660,7 +626,6 @@ img {
   color: var(--text-2);
 }
 
-/* Сообщение */
 .msg {
   display: flex;
   flex-direction: column;
@@ -768,7 +733,6 @@ img {
   animation: caret-blink 1s steps(1) infinite;
 }
 
-/* ---------- Блоки кода ---------- */
 .code-block {
   margin: 6px 0;
   border: 1px solid var(--border-1);
@@ -829,7 +793,6 @@ img {
   display: none;
 }
 
-/* ---------- Спойлеры длинных сообщений ---------- */
 .spoiler {
   margin: 6px 0;
   border: 1px dashed var(--border-2);
@@ -870,9 +833,6 @@ img {
   display: block;
 }
 
-/* =========================================================================
-   9. Карточки предпросмотра файлов (диффы ±, валидация, секреты)
-   ========================================================================= */
 .file-card {
   margin: 6px 0;
   border: 1px solid var(--border-1);
@@ -919,7 +879,6 @@ img {
   font-variant-numeric: tabular-nums;
 }
 
-/* Индикаторы состояния */
 .syntax-state {
   flex: 0 0 auto;
   font-size: 10.5px;
@@ -953,7 +912,6 @@ img {
   border: 1px solid rgba(255, 162, 61, 0.4);
 }
 
-/* Подсветка диффов (±) внутри предпросмотра */
 .diff-line {
   display: block;
   padding: 0 4px;
@@ -1006,7 +964,6 @@ img {
   border-top: 1px solid var(--border-1);
 }
 
-/* Умные кнопки под ответом ИИ */
 .msg-actions {
   display: flex;
   align-items: center;
@@ -1015,7 +972,6 @@ img {
   padding: 2px 0 4px;
 }
 
-/* Плавающие кнопки прыжка по ленте */
 .jump-controls {
   position: absolute;
   right: 8px;
@@ -1046,9 +1002,6 @@ img {
   transform: scale(0.92);
 }
 
-/* =========================================================================
-   10. Нижняя зона ввода
-   ========================================================================= */
 .input-zone {
   flex: 0 0 auto;
   display: flex;
@@ -1059,7 +1012,6 @@ img {
   border-top: 1px solid var(--border-1);
 }
 
-/* Плашка живого статуса */
 .live-status-bar {
   display: flex;
   align-items: center;
@@ -1123,7 +1075,6 @@ img {
   animation: sse-pulse 1.4s ease-in-out infinite;
 }
 
-/* Полоса тарифов */
 .tariff-strip {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -1152,7 +1103,6 @@ img {
   font-weight: 600;
 }
 
-/* Pre-flight строка */
 .preflight-row {
   display: flex;
   align-items: center;
@@ -1220,7 +1170,6 @@ img {
   color: var(--warning);
 }
 
-/* Корзина контекста */
 .context-basket {
   display: flex;
   flex-direction: column;
@@ -1277,7 +1226,6 @@ img {
   background: rgba(255, 93, 93, 0.3);
 }
 
-/* Поле ввода — 100% ширины */
 .prompt-input-container {
   display: flex;
   align-items: flex-end;
@@ -1298,7 +1246,7 @@ img {
   outline: none;
   background: transparent;
   color: var(--text-1);
-  font-size: 16px; /* предотвращает авто-зум при фокусе */
+  font-size: 16px;
   line-height: 1.45;
   resize: none;
 }
@@ -1314,7 +1262,6 @@ img {
   font-size: 15px;
 }
 
-/* Ряд кнопок под полем ввода */
 .input-actions {
   display: flex;
   align-items: center;
@@ -1348,9 +1295,6 @@ img {
   min-width: 100px;
 }
 
-/* =========================================================================
-   11. Нижняя навигация (safe-area-inset-bottom)
-   ========================================================================= */
 .bottom-nav {
   flex: 0 0 auto;
   display: grid;
@@ -1389,9 +1333,6 @@ img {
   line-height: 1;
 }
 
-/* =========================================================================
-   12. Модальные окна (полноэкранные)
-   ========================================================================= */
 .modal-overlay {
   position: fixed;
   inset: 0;
@@ -1470,7 +1411,6 @@ img {
   color: var(--text-3);
 }
 
-/* Полноэкранный редактор */
 .editor-fullscreen {
   flex: 1 1 auto;
   width: 100%;
@@ -1486,9 +1426,6 @@ img {
   line-height: 1.6;
 }
 
-/* =========================================================================
-   13. X-Ray предпросмотр (iframe + консоль + мост ошибки)
-   ========================================================================= */
 .preview-body {
   position: relative;
 }
@@ -1547,9 +1484,6 @@ img {
   -webkit-user-select: text;
 }
 
-/* =========================================================================
-   14. Выдвижное меню (Drawer)
-   ========================================================================= */
 .drawer-overlay {
   justify-content: flex-start;
   background: rgba(4, 6, 10, 0.6);
@@ -1617,9 +1551,6 @@ img {
   color: var(--text-3);
 }
 
-/* =========================================================================
-   15. Шторка памяти (вкладки документов)
-   ========================================================================= */
 .doc-tabs {
   flex: 0 0 auto;
   display: flex;
@@ -1668,9 +1599,6 @@ img {
   -webkit-user-select: text;
 }
 
-/* =========================================================================
-   16. Плашка «Сборка упала»
-   ========================================================================= */
 .build-plate {
   position: fixed;
   left: 8px;
@@ -1694,9 +1622,6 @@ img {
   color: #FFD3D3;
 }
 
-/* =========================================================================
-   17. Тосты и диагностический баннер
-   ========================================================================= */
 #toast-container {
   position: fixed;
   left: 0;
@@ -1808,9 +1733,6 @@ img {
   -webkit-user-select: text;
 }
 
-/* =========================================================================
-   18. Полосы прокрутки
-   ========================================================================= */
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--border-2) transparent;
@@ -1830,9 +1752,6 @@ img {
   border-radius: 3px;
 }
 
-/* =========================================================================
-   19. Анимации
-   ========================================================================= */
 @keyframes caret-blink {
   0% { opacity: 1; }
   50% { opacity: 0; }
@@ -1860,8 +1779,98 @@ img {
 }
 
 /* =========================================================================
-   20. Адаптивность и системные настройки
+   ИСПРАВЛЕНИЕ: прокрутка вкладок «Файлы», «Проекты», «Умы и Ключи»
+   -------------------------------------------------------------------------
+   Вкладки — полноэкранные скролл-контейнеры: весь контент (карточки
+   проектов с формой Паспорта, дерево файлов, кольцо точек) доступен
+   прокруткой до самого низа. Карточки не сжимаются.
    ========================================================================= */
+
+#view-files,
+#view-projects,
+#view-minds {
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(16px + var(--safe-bottom));
+}
+
+/* Внутренние динамические блоки внутри вкладок — нормальная высота */
+#view-files > .view,
+#view-projects > .view {
+  flex: 0 0 auto;
+  overflow: visible;
+  min-height: auto;
+}
+
+/* Карточки внутри вкладок не сжимаются и не обрезаются */
+#view-files .file-card,
+#view-projects .file-card {
+  flex-shrink: 0;
+  overflow: visible;
+  margin-bottom: 8px;
+}
+
+/* Блок Паспорта внутри карточки проекта — раскрыт полностью */
+#view-projects .paste-area {
+  overflow: visible;
+}
+
+/* Секции настроек в «Умы и Ключи» — видимые отступы */
+#view-minds .settings-section,
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0;
+  flex-shrink: 0;
+}
+
+.role-editor,
+.tariff-editor,
+.numeric-param {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border-1);
+  border-radius: var(--radius-m);
+  background: var(--surface-1);
+  margin-bottom: 6px;
+}
+
+.role-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-1);
+  margin: 0;
+}
+
+.settings-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-1);
+  margin: 8px 0 2px;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toggle-label {
+  font-size: 13px;
+  color: var(--text-1);
+}
 
 @media (max-height: 640px) {
   .app-header {
