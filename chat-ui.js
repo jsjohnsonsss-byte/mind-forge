@@ -4,61 +4,47 @@
    • Единый рендер для 4 специалистов (Теоретик, Техник, Доктор, Прямой)
      с панелью улик Доктора «📥 Вытянуть полный лог падения из GitHub»
      и «📋 Вставить ошибку с экрана APK».
-   • Сворачивание длинных сообщений (>N слов) в аккуратный спойлер
-     с кнопкой «📖 Показать полностью (N слов)».
+   • Сворачивание длинных сообщений (>N слов) в аккуратный спойлер.
    • Умные кнопки под каждым ответом ИИ: «➔ В ввод Технику», «📝 Записать в память
      (.md)», «🔄 Повторить», карточки предпросмотра файлов с валидацией
-     синтаксиса и кнопкой «🚀 Запушить в GitHub (N файлов)».
-   • Мобильная эргономика ввода: Enter — всегда перенос строки (отправка по кнопке
-     или Ctrl+Enter), автосохранение черновика, visualViewport, корзина контекста,
-     датчик перегруза и мгновенный «Стоп».
+     синтаксиса, кнопкой «▶ Запустить здесь (Превью)» (работает ДО коммита)
+     и кнопкой «🚀 Запушить в GitHub (N файлов)» с pre-commit проверкой связей.
+   • Аварийный «горячий слот»: перезаписывается на лету при каждом куске
+     стриминга и перед каждым пушем (saveCrashSlot), очищается после успеха.
+   • Мобильная эргономика ввода: Enter — всегда перенос строки, автосохранение
+     черновика, visualViewport, корзина контекста, датчик перегруза, «Стоп».
    ========================================================================= */
 
 import {
-  listProjects,
   getProject,
-  updateProject,
-  setActiveKeyId,
-  getActiveKeyId,
   getKeyProfile,
-  getPanelParams,
+  getActiveKeyId,
   listSessions,
   getSession,
   getActiveSession,
-  getActiveSessionId,
   setActiveSession,
   createSession,
   addMessage,
+  saveMessages,
   updateMessage,
-  setSessionStatus,
   compressSession,
-  deleteSession,
   saveStreamDraft,
   getStreamDraft,
   clearStreamDraft,
-  createSnapshot,
+  createCheckpoint,
+  saveCrashSlot,
+  clearCrashSlot,
   ROOM_IDS
 } from './db.js';
 
-import {
-  copyToClipboard,
-  isNativeHttpEnabled,
-  setNativeHttpEnabled,
-  redactSecrets,
-  universalFetch
-} from './net.js';
+import { copyToClipboard, redactSecrets } from './net.js';
 
 import {
   runChat,
   resumeChat,
   stopAllStreams,
-  isAnyStreaming,
   buildSystemPrompt,
-  resolveModelForRole,
-  PANEL_DEFAULTS,
-  DEFAULT_FALLBACK_MODEL,
-  ROLE_LABELS,
-  PROVIDER_PRESETS
+  PANEL_DEFAULTS
 } from './ai.js';
 
 import {
@@ -73,32 +59,17 @@ import {
 
 import {
   resolveTariff,
-  getTariffStrip,
-  estimateTokenCount,
   estimateHistoryTokens,
   estimateFileWeight,
-  buildContextBasketChips,
   estimateRequestCost,
-  checkContextOverload,
-  buildPreflightSummary,
   recordUsage,
   getExpenseSummary,
   formatExpenseCounters,
   formatCost,
-  formatTokens,
-  getOverloadThreshold,
-  getCurrency,
-  setCurrency,
-  getCurrencyMeta,
-  getFxRates,
-  setFxRates,
-  isPricesInRubles,
-  setPricesInRubles,
-  getPricingCurrency,
-  CURRENCIES
+  formatTokens
 } from './economy.js';
 
-import { createGitHubClient, MEMORY_FILE_NAMES, GitHubError } from './github.js';
+import { createGitHubClient, formatFailureEvidence } from './github.js';
 
 /* =========================================================================
    1. Внутреннее состояние движка
@@ -111,14 +82,15 @@ const TARIFF_BY_BUTTON = {
   master: 'master'
 };
 
-const BUTTON_BY_TARIFF = {
-  econom: 'economy',
-  expert: 'expert',
-  pro: 'profi',
-  master: 'master'
-};
-
 const DRAFT_INPUT_KEY = 'mindforge.chat.inputDraft';
+const DRAFT_SAVE_INTERVAL_MS = 2000;
+
+const ROOM_LABELS = {
+  theorist: 'Теоретик',
+  technician: 'Техник',
+  doctor: 'Доктор',
+  direct: 'Прямой'
+};
 
 const state = {
   activeRoom: 'theorist',
@@ -133,12 +105,10 @@ const state = {
   streaming: false,
   streamTimer: null,
   streamStartedAt: 0,
-  streamDraftSaver: null,
   lastUserQuery: '',
   resumeDraft: null,
   doctorPasteOpen: false,
-  detectedFilesFromError: [],
-  settings: null
+  detectedFilesFromError: []
 };
 
 let elements = {};
@@ -158,17 +128,13 @@ export function initChatUI() {
   bindKeyboardAndViewport();
   bindTariffStrip();
 
-  // Восстановление активного тарифа из localStorage
   const storedTariff = readLocal('mindforge.chat.tariff', 'econom');
   state.activeTariffId = ['econom', 'expert', 'pro', 'master'].includes(storedTariff)
     ? storedTariff
     : 'econom';
   applyTariffSelection();
 
-  // Автосохранение черновика пользовательского ввода
   loadInputDraft();
-
-  // Первичная отрисовка
   refreshAll();
 
   window.addEventListener('beforeunload', () => {
@@ -206,8 +172,8 @@ function cacheElements() {
 
 function readLocal(key, fallback) {
   try {
-    const v = localStorage.getItem(key);
-    return v === null ? fallback : v;
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : value;
   } catch {
     return fallback;
   }
@@ -217,7 +183,18 @@ function writeLocal(key, value) {
   try {
     localStorage.setItem(key, value);
   } catch {
-    /* ignore */
+    /* приватный режим — игнорируем */
+  }
+}
+
+/** Оповещение app.js об успешном коммите (запуск наблюдателя сборок). */
+function notifyCommit(source) {
+  try {
+    window.dispatchEvent(
+      new CustomEvent('mindforge:commit', { detail: { source: source || 'chat' } })
+    );
+  } catch {
+    /* старые WebView без CustomEvent-конструктора — игнорируем */
   }
 }
 
@@ -249,7 +226,6 @@ export async function switchRoom(room) {
     tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
   });
 
-  // Панель улик Доктора
   const doctorPanel = elements['doctor-evidence-panel'];
   if (doctorPanel) {
     doctorPanel.hidden = room !== 'doctor';
@@ -284,6 +260,10 @@ export async function loadActiveSession() {
   updateResumeButton();
 }
 
+/* =========================================================================
+   4. Рендер ленты сообщений
+   ========================================================================= */
+
 function renderMessages() {
   const feed = elements['message-feed'];
   if (!feed) return;
@@ -301,7 +281,7 @@ function renderMessages() {
     empty.className = 'welcome-card';
     empty.innerHTML = [
       '<div class="welcome-emoji" aria-hidden="true">💬</div>',
-      `<h2 class="welcome-title">Комната «${ROLE_LABELS[state.activeRoom] || 'Чат'}»</h2>`,
+      `<h2 class="welcome-title">Комната «${ROOM_LABELS[state.activeRoom] || 'Чат'}»</h2>`,
       '<p class="welcome-text">Задайте вопрос или поставьте задачу — Ум студии ответит с учётом Паспорта проекта.</p>'
     ].join('');
     feed.appendChild(empty);
@@ -317,13 +297,6 @@ function renderMessages() {
   });
 }
 
-const ROOM_LABELS = {
-  theorist: 'Теоретик',
-  technician: 'Техник',
-  doctor: 'Доктор',
-  direct: 'Прямой'
-};
-
 function buildWelcomeCard() {
   const card = document.createElement('div');
   card.id = 'welcome-card';
@@ -331,15 +304,11 @@ function buildWelcomeCard() {
   card.innerHTML = [
     '<div class="welcome-emoji" aria-hidden="true">🔨</div>',
     '<h2 class="welcome-title">Добро пожаловать в MindForge</h2>',
-    '<p class="welcome-text">Автономная студия разработки прямо на смартфоне. Выберите проект в разделе «Проекты» или создайте новый.</p>',
+    '<p class="welcome-text">Автономная студия разработки прямо на смартфоне. Запустите Мастер-путеводитель — он настроит ключ, репозиторий и Паспорт проекта за 5 шагов.</p>',
     '<button id="btn-start-guide" class="btn btn-primary" type="button">🚀 Запустить Мастер-путеводитель</button>'
   ].join('');
   return card;
 }
-
-/* =========================================================================
-   4. Рендер одного сообщения
-   ========================================================================= */
 
 function buildMessageElement(message) {
   const isUser = message.role === 'user';
@@ -351,8 +320,8 @@ function buildMessageElement(message) {
   header.className = 'msg-header';
 
   const roleBadge = document.createElement('span');
-  roleBadge.className = `msg-role-badge role-${message.role === 'user' ? 'user' : state.activeRoom}`;
-  roleBadge.textContent = isUser ? 'Вы' : ROLE_LABELS[state.activeRoom] || 'ИИ';
+  roleBadge.className = `msg-role-badge role-${isUser ? 'user' : state.activeRoom}`;
+  roleBadge.textContent = isUser ? 'Вы' : ROOM_LABELS[state.activeRoom] || 'ИИ';
 
   const time = document.createElement('span');
   time.className = 'msg-time';
@@ -369,19 +338,14 @@ function buildMessageElement(message) {
   renderMessageContent(text, message.content || '');
   body.appendChild(text);
 
-  if (isUser) {
-    body.classList.add('msg-user-body');
-    wrap.appendChild(header);
-    wrap.appendChild(body);
-    return wrap;
-  }
-
   wrap.appendChild(header);
   wrap.appendChild(body);
 
-  appendSmartButtons(wrap, message);
+  if (!isUser) {
+    appendSmartButtons(wrap, message);
+  }
 
-  if (message.streaming) {
+  if (message.meta && message.meta.streaming) {
     wrap.classList.add('msg-streaming');
   }
 
@@ -390,7 +354,6 @@ function buildMessageElement(message) {
 
 function renderMessageContent(container, text) {
   const source = String(text ?? '');
-
   const parts = splitCodeBlocks(source);
   container.innerHTML = '';
 
@@ -398,10 +361,10 @@ function renderMessageContent(container, text) {
     if (part.type === 'code') {
       container.appendChild(buildCodeBlock(part.lang, part.code));
     } else {
-      const p = document.createElement('div');
-      p.className = 'msg-text-plain';
-      p.textContent = part.text;
-      container.appendChild(p);
+      const plain = document.createElement('div');
+      plain.className = 'msg-text-plain';
+      plain.textContent = part.text;
+      container.appendChild(plain);
     }
   }
 
@@ -469,10 +432,10 @@ function buildCodeBlock(lang, code) {
   const expandBtn = document.createElement('button');
   expandBtn.type = 'button';
   expandBtn.className = 'code-expand-btn';
-  expandBtn.textContent = 'Развернуть';
+  expandBtn.textContent = 'Свернуть';
   expandBtn.addEventListener('click', () => {
     const collapsed = block.classList.toggle('is-collapsed');
-    expandBtn.textContent = collapsed ? 'Свернуть' : 'Развернуть';
+    expandBtn.textContent = collapsed ? 'Развернуть' : 'Свернуть';
   });
 
   actions.appendChild(copyBtn);
@@ -509,10 +472,15 @@ function applyWordCollapse(container) {
     const toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'spoiler-toggle';
-    toggle.innerHTML = [
-      `<span>📖 Показать полностью (${words.length} слов)</span>`,
-      '<span class="spoiler-arrow">▼</span>'
-    ].join('');
+
+    const label = document.createElement('span');
+    label.textContent = `📖 Показать полностью (${words.length} слов)`;
+    const arrow = document.createElement('span');
+    arrow.className = 'spoiler-arrow';
+    arrow.textContent = '▼';
+
+    toggle.appendChild(label);
+    toggle.appendChild(arrow);
 
     const content = document.createElement('div');
     content.className = 'spoiler-content';
@@ -521,7 +489,7 @@ function applyWordCollapse(container) {
     toggle.addEventListener('click', () => {
       spoiler.classList.toggle('open');
       const isOpen = spoiler.classList.contains('open');
-      toggle.querySelector('span').textContent = isOpen
+      label.textContent = isOpen
         ? '📖 Свернуть'
         : `📖 Показать полностью (${words.length} слов)`;
     });
@@ -547,41 +515,32 @@ function appendSmartButtons(wrap, message) {
   const actions = document.createElement('div');
   actions.className = 'msg-actions';
 
-  const isAssistant = message.role !== 'user';
+  const toTechBtn = document.createElement('button');
+  toTechBtn.type = 'button';
+  toTechBtn.className = 'btn btn-ghost btn-mini';
+  toTechBtn.textContent = '➔ В ввод Технику';
+  toTechBtn.addEventListener('click', () => handleSendToTechnician(message));
+  actions.appendChild(toTechBtn);
 
-  if (isAssistant) {
-    // «➔ В ввод Технику»
-    const toTechBtn = document.createElement('button');
-    toTechBtn.type = 'button';
-    toTechBtn.className = 'btn btn-ghost btn-mini';
-    toTechBtn.textContent = '➔ В ввод Технику';
-    toTechBtn.addEventListener('click', () => handleSendToTechnician(message));
-    actions.appendChild(toTechBtn);
+  const memoryBtn = document.createElement('button');
+  memoryBtn.type = 'button';
+  memoryBtn.className = 'btn btn-ghost btn-mini';
+  memoryBtn.textContent = '📝 Записать в память (.md)';
+  memoryBtn.addEventListener('click', () => handleWriteToMemory(message));
+  actions.appendChild(memoryBtn);
 
-    // «📝 Записать в память (.md)»
-    const memoryBtn = document.createElement('button');
-    memoryBtn.type = 'button';
-    memoryBtn.className = 'btn btn-ghost btn-mini';
-    memoryBtn.textContent = '📝 Записать в память (.md)';
-    memoryBtn.addEventListener('click', () => handleWriteToMemory(message));
-    actions.appendChild(memoryBtn);
+  const retryBtn = document.createElement('button');
+  retryBtn.type = 'button';
+  retryBtn.className = 'btn btn-ghost btn-mini';
+  retryBtn.textContent = '🔄 Повторить';
+  retryBtn.addEventListener('click', () => handleRetry(message));
+  actions.appendChild(retryBtn);
 
-    // «🔄 Повторить»
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'btn btn-ghost btn-mini';
-    retryBtn.textContent = '🔄 Повторить';
-    retryBtn.addEventListener('click', () => handleRetry(message));
-    actions.appendChild(retryBtn);
-  }
-
-  // Карточки файлов (для Техника и Прямого)
   const room = state.activeRoom;
-  if (isAssistant && (room === 'technician' || room === 'direct')) {
+  if (room === 'technician' || room === 'direct') {
     const parsed = parseResponseFiles(message.content || '');
     if (parsed.knownFiles.length > 0) {
-      const preview = buildFilePreviewCard(parsed.knownFiles);
-      actions.appendChild(preview);
+      actions.appendChild(buildFilePreviewCard(parsed.knownFiles));
     }
   }
 
@@ -629,16 +588,35 @@ function buildFilePreviewCard(files) {
     card.appendChild(row);
   });
 
-  // Кнопка «🚀 Запушить в GitHub (N файлов)»
+  const actionsRow = document.createElement('div');
+  actionsRow.className = 'file-card-actions';
+
+  // ▶ Мгновенный локальный предпросмотр — работает ещё ДО коммита
+  const previewBtn = document.createElement('button');
+  previewBtn.type = 'button';
+  previewBtn.className = 'btn btn-secondary btn-mini';
+  previewBtn.textContent = '▶ Запустить здесь (Превью)';
+  previewBtn.addEventListener('click', async () => {
+    try {
+      const modals = await import('./modals.js');
+      if (modals && typeof modals.openPreviewForFiles === 'function') {
+        modals.openPreviewForFiles(files);
+      } else {
+        showToastMessage('Модуль превью недоступен', 'error');
+      }
+    } catch (error) {
+      showToastMessage(`Не удалось открыть превью: ${error.message}`, 'error');
+    }
+  });
+  actionsRow.appendChild(previewBtn);
+
   const pushBtn = document.createElement('button');
   pushBtn.type = 'button';
   pushBtn.className = 'btn btn-primary btn-mini';
   pushBtn.textContent = `🚀 Запушить в GitHub (${files.length} файл(ов))`;
   pushBtn.addEventListener('click', () => handlePushFiles(files));
-
-  const actionsRow = document.createElement('div');
-  actionsRow.className = 'file-card-actions';
   actionsRow.appendChild(pushBtn);
+
   card.appendChild(actionsRow);
 
   return card;
@@ -662,19 +640,19 @@ async function handlePushFiles(files) {
     return;
   }
 
+  // 1. Предупреждение при ошибке синтаксиса ДО отправки в GitHub
   const validation = validateFilesSyntax(files);
   if (!validation.ok) {
     const errorFile = validation.errors[0];
-    showToastMessage(
-      `Ошибка синтаксиса в ${errorFile.path}${errorFile.error && errorFile.error.line ? ` (строка ${errorFile.error.line})` : ''}`,
-      'error'
+    const confirmed = window.confirm(
+      `⚠️ Синтаксическая ошибка в ${errorFile.path}${errorFile.error && errorFile.error.line ? ` (строка ${errorFile.error.line})` : ''}:\n${errorFile.error.message}\n\nВсё равно запушить в GitHub?`
     );
-    return;
+    if (!confirmed) return;
   }
 
-  // Diff Guard перед пушем
+  const entries = files.map((file) => ({ path: file.path, content: file.content }));
+
   try {
-    const dgSettings = await getDiffGuardSettings(keyId);
     const client = createGitHubClient({
       token: profile.githubToken,
       owner: state.activeProject.owner,
@@ -682,6 +660,35 @@ async function handlePushFiles(files) {
       branch: state.activeProject.branch || 'main'
     });
 
+    // 2. Pre-commit проверка связей: импорты и <script src> не должны
+    //    указывать на несуществующие файлы; предупреждаем о «сиротах».
+    let links = null;
+    try {
+      links = await client.checkLinksForCommit(entries);
+    } catch {
+      links = null;
+    }
+
+    if (links && !links.ok) {
+      const list = links.broken
+        .slice(0, 5)
+        .map((item) => `${item.file} → ${item.target}`)
+        .join('\n');
+      const confirmed = window.confirm(
+        `⚠️ Оборванные связи после коммита:\n${list}\n\nПродолжить пуш?`
+      );
+      if (!confirmed) return;
+    }
+    if (links && links.orphans && links.orphans.length) {
+      showToastMessage(
+        `⚠️ Сироты после рефакторинга: ${links.orphans.slice(0, 3).join(', ')}`,
+        'warning',
+        6000
+      );
+    }
+
+    // 3. Diff Guard
+    const dgSettings = await getDiffGuardSettings(keyId);
     const existingPaths = await client.listAllPaths();
     const oldFiles = {};
     for (const path of existingPaths) {
@@ -694,41 +701,63 @@ async function handlePushFiles(files) {
     const analysis = analyzeDiffGuard(files, oldFiles, dgSettings);
     if (analysis.triggered) {
       const warning = formatDiffGuardWarning(analysis);
-      const confirmed = window.confirm(`${warning}\n\nНажмите «ОК», чтобы подтвердить рефакторинг, или «Отмена», чтобы вернуть полный код.`);
+      const confirmed = window.confirm(
+        `${warning}\n\nНажмите «ОК», чтобы подтвердить рефакторинг, или «Отмена», чтобы вернуть полный код.`
+      );
       if (!confirmed) {
         showToastMessage('Пуш отменён — вернитесь к полному коду', 'info');
         return;
       }
     }
 
-    // Снимок перед коммитом
+    // 4. Аварийный «горячий слот» перед нажатием «Запушить»
+    try {
+      await saveCrashSlot(
+        state.activeProjectId,
+        entries.map((entry) => `// ${entry.path}\n${entry.content}`).join('\n\n'),
+        { kind: 'push', room: state.activeRoom, fileCount: entries.length }
+      );
+    } catch {
+      /* горячий слот — лучшая попытка */
+    }
+
+    // 5. Кольцо рабочих точек: снимок затронутых файлов перед коммитом
     if (existingPaths.length) {
-      const snapshotFiles = [];
+      const checkpointFiles = [];
       for (const path of existingPaths) {
         const file = await client.getFile(path);
-        if (file) snapshotFiles.push({ path, content: file.content });
+        if (file) checkpointFiles.push({ path, content: file.content });
       }
-      await createSnapshot(state.activeProjectId, snapshotFiles, 'Перед пушем из чата');
+      await createCheckpoint(state.activeProjectId, checkpointFiles, 'Перед пушем из чата');
     }
 
     showToastMessage('Отправка файлов в GitHub…', 'info');
 
     const commit = await client.commitEntries(
-      files.map((file) => ({ path: file.path, content: file.content })),
+      entries,
       `MindForge: обновление ${files.length} файл(ов) из чата`
     );
 
-    if (commit.ok) {
+    if (commit && commit.ok) {
+      // Горячий слот более не нужен — пуш завершился успешно
+      try {
+        await clearCrashSlot(state.activeProjectId);
+      } catch {
+        /* ignore */
+      }
+
       showToastMessage(`Готово: ${files.length} файл(ов) запушено в GitHub`, 'success');
-      // Авто-карта файлов в ARCHITECTURE.md
+
+      // Живая карта: дерево + граф зависимостей без удалённых файлов
       if (state.panel && state.panel.autoFileMap !== false) {
         try {
-          const paths = await client.listAllPaths();
-          await client.updateArchitectureFile(paths);
+          await client.rebuildArchitectureMap();
         } catch {
-          /* ignore */
+          /* авто-карта файлов необязательна */
         }
       }
+
+      notifyCommit('chat-push');
     } else {
       showToastMessage('Не удалось запушить файлы', 'error');
     }
@@ -755,6 +784,7 @@ async function handleSendToTechnician(message) {
     input.value = summary;
     input.focus();
     autoResizeInput();
+    saveInputDraft();
     showToastMessage('ТЗ вставлено в поле ввода Техника', 'success');
   }
 }
@@ -794,13 +824,17 @@ async function handleWriteToMemory(message) {
     const devlog = await client.getFile('DEVLOG.md');
     const stamp = new Date().toISOString().slice(0, 10);
     const newEntry = `| ${stamp} | ${summary.replace(/\|/g, '/').slice(0, 500)} | Записано из чата MindForge |\n`;
-    const updated = (devlog && devlog.content ? devlog.content : '# 📓 DEVLOG.md — журнал решений\n\n| Дата | Решение | Причина |\n| --- | --- | --- |\n') + newEntry;
+    const base = devlog && devlog.content
+      ? devlog.content
+      : '# 📓 DEVLOG.md — журнал решений\n\n| Дата | Решение | Причина |\n| --- | --- | --- |\n';
+    const updated = base + newEntry;
 
     await client.commitEntries(
       [{ path: 'DEVLOG.md', content: updated }],
       'MindForge: запись выжимки решения в DEVLOG.md'
     );
 
+    notifyCommit('memory-write');
     showToastMessage('Выжимка записана в DEVLOG.md и запушена в GitHub', 'success');
   } catch (error) {
     showToastMessage(`Не удалось записать в память: ${error.message}`, 'error');
@@ -818,7 +852,6 @@ async function handleRetry(message) {
     return;
   }
 
-  // Находим последний запрос пользователя перед этим ответом
   const messages = state.messages;
   const idx = messages.findIndex((m) => m.id === message.id);
   if (idx === -1) return;
@@ -837,13 +870,11 @@ async function handleRetry(message) {
 
   const userMessage = messages[userIdx];
 
-  // Удаляем ответ и все последующие сообщения
   const remaining = messages.slice(0, userIdx + 1);
   await saveMessages(state.activeSession.id, remaining);
   state.messages = remaining;
   renderMessages();
 
-  // Отправляем заново
   await sendMessage(userMessage.content, { isRetry: true });
 }
 
@@ -965,16 +996,15 @@ async function handlePullCrashLog() {
     });
 
     const evidence = await client.fetchFullFailureEvidence();
-    const { formatFailureEvidence } = await import('./github.js');
     const text = formatFailureEvidence(evidence);
 
-    // Добавляем улики в поле ввода для отправки Доктору
     const input = elements['prompt-input'];
     if (input) {
       const intro = '📉 Вот полный лог падения последней сборки с GitHub:\n\n';
       input.value = intro + text;
       input.focus();
       autoResizeInput();
+      saveInputDraft();
       showToastMessage('Лог падения извлечён и вставлен в поле ввода', 'success');
     }
   } catch (error) {
@@ -1009,8 +1039,8 @@ async function handleAnalyzePastedError() {
   input.value = prompt;
   input.focus();
   autoResizeInput();
+  saveInputDraft();
 
-  // Закрываем область вставки
   const area = elements['apk-error-paste-area'];
   if (area) area.hidden = true;
   const pasteBtn = elements['btn-paste-apk-error'];
@@ -1040,19 +1070,13 @@ function bindInputZone() {
       saveInputDraft();
     });
 
-    // Enter — всегда перенос строки; Ctrl+Enter — отправка
     input.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') {
-        if (event.ctrlKey || event.metaKey) {
-          event.preventDefault();
-          handleSend();
-          return;
-        }
-        // По умолчанию Enter делает перенос строки — ничего не перехватываем
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        handleSend();
       }
     });
 
-    // Автовосстановление фокуса после закрытия клавиатуры
     input.addEventListener('blur', () => {
       saveInputDraft();
     });
@@ -1097,11 +1121,7 @@ function bindKeyboardAndViewport() {
   if (window.visualViewport) {
     const onResize = () => {
       const vv = window.visualViewport;
-      document.documentElement.style.setProperty(
-        '--vv-height',
-        `${vv.height}px`
-      );
-      // Прокручиваем ленту при появлении клавиатуры
+      document.documentElement.style.setProperty('--vv-height', `${vv.height}px`);
       const feed = elements['message-feed'];
       if (feed && state.activeSession) {
         feed.scrollTop = feed.scrollHeight;
@@ -1181,7 +1201,8 @@ async function attachFile(file) {
   if (!file) return;
 
   const text = await readFileAsText(file);
-  const weight = estimateFileWeight(text, await resolveTariff(null, state.activeTariffId));
+  const tariff = await resolveTariff(getActiveKeyId(), state.activeTariffId);
+  const weight = estimateFileWeight(text, tariff);
 
   state.attachments.push({
     name: file.name,
@@ -1228,6 +1249,7 @@ function renderContextBasket() {
     remove.type = 'button';
     remove.className = 'chip-remove';
     remove.textContent = '×';
+    remove.setAttribute('aria-label', `Убрать ${file.name} из корзины`);
     remove.addEventListener('click', () => {
       state.attachments = state.attachments.filter((f) => f !== file);
       renderContextBasket();
@@ -1251,7 +1273,8 @@ function updateContextSensor() {
   const attachTokens = state.attachments.reduce((sum, f) => sum + f.tokens, 0);
   const totalTokens = historyTokens + attachTokens;
 
-  const threshold = Number(state.panel && state.panel.overloadThreshold) || PANEL_DEFAULTS.overloadThreshold;
+  const threshold =
+    Number(state.panel && state.panel.overloadThreshold) || PANEL_DEFAULTS.overloadThreshold;
   const percent = threshold > 0 ? Math.round((totalTokens / threshold) * 100) : 0;
 
   fill.style.width = `${Math.min(100, percent)}%`;
@@ -1271,7 +1294,6 @@ async function handleTrimContext() {
     return;
   }
 
-  // Оставляем выжимку последних сообщений
   const keep = messages.slice(-4);
   const summaryText = keep
     .map((m) => `${m.role === 'user' ? 'Пользователь' : 'Ассистент'}: ${String(m.content).slice(0, 200)}`)
@@ -1285,7 +1307,7 @@ async function handleTrimContext() {
 }
 
 /* =========================================================================
-   10. Tariff strip
+   10. Полоса тарифов
    ========================================================================= */
 
 function bindTariffStrip() {
@@ -1353,6 +1375,38 @@ async function handleSend() {
   updateContextSensor();
 }
 
+/**
+ * Аккумулятор аварийной защиты: черновик в сессии + «горячий слот» проекта
+ * перезаписываются на лету (не чаще раза в DRAFT_SAVE_INTERVAL_MS).
+ */
+function createDraftSaver(sessionId) {
+  let lastSavedAt = 0;
+  return async (partialText) => {
+    const now = Date.now();
+    if (now - lastSavedAt < DRAFT_SAVE_INTERVAL_MS || !partialText) return;
+    lastSavedAt = now;
+
+    try {
+      await saveStreamDraft(sessionId, partialText, {
+        room: state.activeRoom,
+        reason: 'streaming'
+      });
+    } catch {
+      /* черновик — лучшая попытка */
+    }
+
+    try {
+      await saveCrashSlot(state.activeProjectId, partialText, {
+        kind: 'stream',
+        room: state.activeRoom,
+        sessionId
+      });
+    } catch {
+      /* горячий слот — лучшая попытка */
+    }
+  };
+}
+
 async function sendMessage(text, options = {}) {
   if (!state.activeSession) {
     showToastMessage('Нет активной ветки чата', 'error');
@@ -1361,7 +1415,6 @@ async function sendMessage(text, options = {}) {
 
   const sessionId = state.activeSession.id;
 
-  // 1. Сохраняем сообщение пользователя
   const userMessage = await addMessage(sessionId, {
     role: 'user',
     content: text
@@ -1369,7 +1422,6 @@ async function sendMessage(text, options = {}) {
   state.messages.push(userMessage);
   state.lastUserQuery = text;
 
-  // 2. Готовим контекст: система + паспорт + память + история
   const panel = state.panel;
   const memoryFiles = await loadMemoryFiles();
 
@@ -1381,7 +1433,6 @@ async function sendMessage(text, options = {}) {
     memoryFiles
   });
 
-  // 3. Создаём сообщение-заглушку для ассистента
   const assistantMessage = await addMessage(sessionId, {
     role: 'assistant',
     content: '',
@@ -1393,23 +1444,22 @@ async function sendMessage(text, options = {}) {
   updateStatus('pending');
   startStreamTimer();
 
-  // 4. Аккумулятор черновика — сохраняем каждые 2000 мс
-  let draftSaver = null;
-  let lastSavedAt = 0;
+  const outbound = state.messages
+    .filter((m) => m.role === 'user' || m.role === 'assistant')
+    .slice(0, -1)
+    .map((m) => ({ role: m.role, content: m.content }));
 
-  const saveDraft = async (partialText) => {
-    const now = Date.now();
-    if (now - lastSavedAt < 2000 || !partialText) return;
-    lastSavedAt = now;
-    try {
-      await saveStreamDraft(sessionId, partialText, {
-        room: state.activeRoom,
-        reason: 'streaming'
-      });
-    } catch {
-      /* ignore */
+  if (options.attachments && options.attachments.length) {
+    const lastUser = [...outbound].reverse().find((m) => m.role === 'user');
+    if (lastUser) {
+      const attachmentsText = options.attachments
+        .map((f) => `--- Файл: ${f.name} ---\n${redactSecrets(f.content)}`)
+        .join('\n\n');
+      lastUser.content = `${lastUser.content}\n\n${attachmentsText}`;
     }
-  };
+  }
+
+  const saveDraft = createDraftSaver(sessionId);
 
   state.streaming = true;
   state.streamStartedAt = Date.now();
@@ -1418,7 +1468,7 @@ async function sendMessage(text, options = {}) {
     const result = await runChat({
       sessionId,
       room: state.activeRoom,
-      messages: state.messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(0, -1),
+      messages: outbound,
       systemPrompt,
       project: state.activeProject,
       tariffId: state.activeTariffId,
@@ -1429,14 +1479,13 @@ async function sendMessage(text, options = {}) {
           updateStreamingMessage(assistantMessage.id, fullText);
           saveDraft(fullText);
         },
-        onReasoning: (delta) => {
-          // reasoning_content — просто индикатор, если включён
+        onReasoning: () => {
           updateReasoningIndicator(true);
         },
-        onUsage: (usage) => {
-          // usage приходит по завершении — сохраним для expense
+        onUsage: () => {
+          /* usage обрабатывается в onDone через payload.usage */
         },
-        onStatus: (status, extra) => {
+        onStatus: (status) => {
           if (status === 'receiving') {
             updateStatus('receiving');
           } else if (status === 'watchdog') {
@@ -1448,10 +1497,10 @@ async function sendMessage(text, options = {}) {
           updateStatus('done');
         },
         onAbort: async (payload) => {
-          await handleStreamBreak(sessionId, assistantMessage.id, payload.partialText || '');
+          await handleStreamBreak(sessionId, payload.partialText || '');
         },
         onError: async (payload) => {
-          await handleStreamBreak(sessionId, assistantMessage.id, payload.partialText || '');
+          await handleStreamBreak(sessionId, payload.partialText || '');
           showToastMessage(
             `Ошибка: ${payload.error && payload.error.message ? payload.error.message : 'неизвестная'}`,
             'error',
@@ -1461,18 +1510,14 @@ async function sendMessage(text, options = {}) {
       }
     });
 
-    // Обработка итогового статуса
-    if (result && result.status === 'done') {
-      // уже обработано в onDone
-    } else if (result && result.status === 'aborted') {
-      await handleStreamBreak(sessionId, assistantMessage.id, result.partialText || '');
-    } else if (result && result.status === 'error') {
-      await handleStreamBreak(sessionId, assistantMessage.id, result.partialText || '');
+    if (result && (result.status === 'aborted' || result.status === 'error')) {
+      await handleStreamBreak(sessionId, result.partialText || '');
     }
   } finally {
     state.streaming = false;
     stopStreamTimer();
     updateStatus('idle');
+    updateResumeButton();
   }
 }
 
@@ -1484,15 +1529,13 @@ async function finalizeAssistantMessage(messageId, text, usage) {
     meta: { streaming: false }
   });
 
-  // Обновляем DOM
-  const msgEl = document.querySelector(`[data-message-id="${messageId}"]`);
-  if (msgEl) {
-    msgEl.classList.remove('msg-streaming');
-    const textEl = msgEl.querySelector('.msg-text');
-    if (textEl) renderMessageContent(textEl, text);
+  const local = state.messages.find((m) => m.id === messageId);
+  if (local) {
+    local.content = text;
+    local.meta = { streaming: false };
   }
+  renderMessages();
 
-  // Записываем расход
   if (usage) {
     const tokensIn = Number(usage.prompt_tokens) || 0;
     const tokensOut = Number(usage.completion_tokens) || 0;
@@ -1505,8 +1548,14 @@ async function finalizeAssistantMessage(messageId, text, usage) {
     updateExpenseCounter();
   }
 
-  // Чистим черновик
+  // Ответ успешно завершён — черновик и горячий слот больше не нужны
   await clearStreamDraft(state.activeSession.id);
+  try {
+    await clearCrashSlot(state.activeProjectId);
+  } catch {
+    /* ignore */
+  }
+  state.resumeDraft = null;
   updateResumeButton();
 }
 
@@ -1516,12 +1565,11 @@ function updateStreamingMessage(messageId, text) {
   const textEl = msgEl.querySelector('.msg-text');
   if (!textEl) return;
 
-  // Оптимизация: не перерисовываем код-блоки на каждом чанке
   textEl.innerHTML = '';
-  const p = document.createElement('div');
-  p.className = 'msg-text-plain';
-  p.textContent = text;
-  textEl.appendChild(p);
+  const plain = document.createElement('div');
+  plain.className = 'msg-text-plain';
+  plain.textContent = text;
+  textEl.appendChild(plain);
 
   const feed = elements['message-feed'];
   if (feed) feed.scrollTop = feed.scrollHeight;
@@ -1534,6 +1582,17 @@ async function handleStreamBreak(sessionId, partialText) {
     room: state.activeRoom,
     reason: 'break'
   });
+
+  // Горячий слот сохраняется — восстановление доступно после перезапуска
+  try {
+    await saveCrashSlot(state.activeProjectId, partialText, {
+      kind: 'break',
+      room: state.activeRoom,
+      sessionId
+    });
+  } catch {
+    /* ignore */
+  }
 
   state.resumeDraft = { text: partialText };
   updateResumeButton();
@@ -1557,7 +1616,8 @@ async function handleResumeStream() {
     return;
   }
 
-  const draft = await getStreamDraft(state.activeSession.id);
+  const sessionId = state.activeSession.id;
+  const draft = await getStreamDraft(sessionId);
   if (!draft || !draft.text) {
     state.resumeDraft = null;
     updateResumeButton();
@@ -1565,14 +1625,19 @@ async function handleResumeStream() {
     return;
   }
 
-  // Удаляем последний недописанный ответ из истории
   const messages = state.messages;
   if (messages.length && messages[messages.length - 1].role === 'assistant') {
-    const lastId = messages[messages.length - 1].id;
-    const filtered = messages.filter((m) => m.id !== lastId);
-    await saveMessages(state.activeSession.id, filtered);
+    const filtered = messages.slice(0, -1);
+    await saveMessages(sessionId, filtered);
     state.messages = filtered;
   }
+
+  const placeholder = await addMessage(sessionId, {
+    role: 'assistant',
+    content: draft.text,
+    meta: { streaming: true, resumed: true }
+  });
+  state.messages.push(placeholder);
 
   renderMessages();
   updateStatus('resuming');
@@ -1582,73 +1647,58 @@ async function handleResumeStream() {
 
   const panel = state.panel;
   const memoryFiles = await loadMemoryFiles();
+  const saveDraft = createDraftSaver(sessionId);
 
   try {
     const result = await resumeChat({
-      sessionId: state.activeSession.id,
+      sessionId,
       draft: { text: draft.text },
       room: state.activeRoom,
       project: state.activeProject,
       tariffId: state.activeTariffId,
       panel,
       memoryFiles,
-      messages: state.messages,
+      messages: state.messages.slice(0, -1),
       callbacks: {
         onToken: (delta, fullText) => {
-          updateStreamingMessagePlaceholder(draft.text + fullText);
+          const full = draft.text + fullText;
+          updateStreamingMessage(placeholder.id, full);
+          saveDraft(full);
         },
         onStatus: (status) => {
           if (status === 'receiving') updateStatus('receiving');
         },
         onDone: async (payload) => {
           const fullText = draft.text + (payload.text || '');
-          await finalizeAssistantMessage(
-            getCurrentAssistantPlaceholderId(),
-            fullText,
-            payload.usage
-          );
+          await finalizeAssistantMessage(placeholder.id, fullText, payload.usage);
           updateStatus('done');
         },
         onAbort: async (payload) => {
           const fullText = draft.text + (payload.partialText || '');
-          await handleStreamBreak(state.activeSession.id, fullText);
+          await handleStreamBreak(sessionId, fullText);
         },
         onError: async (payload) => {
           const fullText = draft.text + (payload.partialText || '');
-          await handleStreamBreak(state.activeSession.id, fullText);
+          await handleStreamBreak(sessionId, fullText);
+          showToastMessage(
+            `Ошибка: ${payload.error && payload.error.message ? payload.error.message : 'неизвестная'}`,
+            'error',
+            5000
+          );
         }
       }
     });
 
     if (result && (result.status === 'aborted' || result.status === 'error')) {
       const fullText = draft.text + (result.partialText || '');
-      await handleStreamBreak(state.activeSession.id, fullText);
+      await handleStreamBreak(sessionId, fullText);
     }
   } finally {
     state.streaming = false;
     stopStreamTimer();
     updateStatus('idle');
-    state.resumeDraft = null;
     updateResumeButton();
   }
-}
-
-function getCurrentAssistantPlaceholderId() {
-  const msgs = state.messages;
-  for (let i = msgs.length - 1; i >= 0; i -= 1) {
-    if (msgs[i].role === 'assistant') return msgs[i].id;
-  }
-  return null;
-}
-
-let resumePlaceholderId = null;
-
-function updateStreamingMessagePlaceholder(text) {
-  if (!resumePlaceholderId) {
-    resumePlaceholderId = getCurrentAssistantPlaceholderId();
-  }
-  if (!resumePlaceholderId) return;
-  updateStreamingMessage(resumePlaceholderId, text);
 }
 
 function updateResumeButton() {
@@ -1662,7 +1712,7 @@ function updateResumeButton() {
    12. Статус, таймер, SSE-индикатор
    ========================================================================= */
 
-function updateStatus(status, extra) {
+function updateStatus(status) {
   const bar = elements['live-status-bar'];
   const indicator = elements['status-indicator'];
   const textEl = elements['status-text'];
@@ -1718,7 +1768,6 @@ function stopStreamTimer() {
 }
 
 function updateReasoningIndicator(active) {
-  // Можно подсветить SSE-индикатор в другой цвет при reasoning
   const sse = elements['sse-indicator'];
   if (!sse) return;
   sse.textContent = active ? 'SSE · reasoning' : 'SSE · приём';
@@ -1735,18 +1784,14 @@ async function updatePreflight() {
   const panel = state.panel || {};
   const tariff = await resolveTariff(getActiveKeyId(), state.activeTariffId);
 
-  const historyTokens = estimateHistoryTokens(state.messages);
   const attachText = state.attachments.map((f) => f.content).join('\n');
-  const systemTokens = estimateTokenCount(buildSystemPrompt({
-    role: state.activeRoom,
-    project: state.activeProject,
-    roleConfig: null,
-    panel
-  }));
+  const systemPromptText = state.activeProject
+    ? buildSystemPrompt({ role: state.activeRoom, project: state.activeProject, roleConfig: null, panel })
+    : '';
 
   const estimate = estimateRequestCost(
     {
-      systemPrompt: 'x'.repeat(systemTokens),
+      systemPrompt: systemPromptText,
       passport: '',
       messages: state.messages,
       attachedFiles: attachText
@@ -1864,9 +1909,11 @@ async function createNewChat(withSummary) {
   setActiveSession(state.activeProjectId, state.activeRoom, session.id);
   state.activeSession = session;
   state.messages = session.messages || [];
+  state.resumeDraft = null;
 
   await renderHistoryBranches();
   renderMessages();
+  updateResumeButton();
   showToastMessage(
     withSummary ? 'Новый чат с переносом выжимки создан' : 'Новый чат с чистого листа создан',
     'success'
@@ -1892,7 +1939,7 @@ async function handleCompressChat() {
 }
 
 /* =========================================================================
-   15. Навигация и заголовок
+   15. Навигация и кнопки прыжка
    ========================================================================= */
 
 function bindNavigation() {
@@ -1983,7 +2030,9 @@ export async function refreshProjectInHeader() {
   badgeEl.textContent = platform || '—';
   badgeEl.setAttribute(
     'data-platform',
-    platform ? platform.toLowerCase().includes('android') ? 'android' : 'web' : 'none'
+    platform
+      ? platform.toLowerCase().includes('android') ? 'android' : 'web'
+      : 'none'
   );
 }
 
@@ -2140,5 +2189,93 @@ export function onPanelUpdated() {
   refreshAll();
 }
 
+/* =========================================================================
+   19. Приём файлов из «+ Файлы» (modals.js) в корзину контекста
+   ========================================================================= */
 
-window.MindForge.__chatGetState = getChatState;
+export async function attachFilesFromRepo(files) {
+  const list = Array.isArray(files) ? files : [];
+  if (!list.length) return;
+
+  const tariff = await resolveTariff(getActiveKeyId(), state.activeTariffId);
+
+  for (const file of list) {
+    if (!file || !file.path) continue;
+    const content = String(file.content ?? '');
+    const weight = estimateFileWeight(content, tariff);
+
+    state.attachments.push({
+      name: file.path,
+      size: content.length,
+      content,
+      tokens: weight.tokens,
+      cost: weight.cost
+    });
+  }
+
+  renderContextBasket();
+  updateContextSensor();
+  updatePreflight();
+}
+
+/* =========================================================================
+   20. Восстановление черновика обрыва (вызывается из app.js)
+   ========================================================================= */
+
+export async function checkStreamDraft() {
+  if (!state.activeSession) {
+    state.resumeDraft = null;
+    updateResumeButton();
+    return state.resumeDraft;
+  }
+
+  try {
+    const draft = await getStreamDraft(state.activeSession.id);
+    state.resumeDraft = draft && draft.text ? { text: draft.text } : null;
+  } catch {
+    state.resumeDraft = null;
+  }
+
+  updateResumeButton();
+  return state.resumeDraft;
+}
+
+/* =========================================================================
+   21. Маршрутизация текста в комнату Доктора
+   (используется app.js для плашки «❌ Сборка упала» и modals.js для ошибок
+   локального превью)
+   ========================================================================= */
+
+/** Переключиться на Доктора и вставить произвольный текст в поле ввода. */
+export async function sendTextToDoctor(text, options = {}) {
+  await switchRoom('doctor');
+  switchView('chat');
+
+  const input = elements['prompt-input'];
+  if (input) {
+    input.value = String(text ?? '');
+    autoResizeInput();
+    saveInputDraft();
+    input.focus();
+  }
+
+  if (options.toast) {
+    showToastMessage(options.toast, options.toastType || 'info', options.toastTimeout);
+  }
+}
+
+/** Открыть Доктора с уже загруженным полным логом падения с GitHub. */
+export async function openDoctorWithCrashLog() {
+  await switchRoom('doctor');
+  switchView('chat');
+  await handlePullCrashLog();
+}
+
+/* =========================================================================
+   22. Глобальная точка доступа к состоянию чата
+   ========================================================================= */
+
+if (typeof window !== 'undefined') {
+  window.MindForge = window.MindForge || {};
+  window.MindForge.__chatGetState = getChatState;
+}
