@@ -1,33 +1,39 @@
 /* =========================================================================
    modals.js — менеджер файлов репозитория, шторка «Память 🧠»,
-   «Книга проекта / Мастер-архив (PROJECT_CODEX.md)» и выдвижное меню
+   «Корзина контекста (+ Файлы)», «Книга проекта / Мастер-Архив» и
+   управление проектами с редактированием Паспорта на лету
    -------------------------------------------------------------------------
-   • Вкладка «Файлы»: просмотр дерева, редактирование, «＋ Новый файл»,
-     выделение чекбоксами для массового удаления одним коммитом, снапшоты
-     с откатом и кнопка «Сбросить проект до нуля» (очищает репозиторий
-     на GitHub И вызывает purgeProjectData в IndexedDB, полностью удаляя
-     старые ветки чатов).
-   • Шторка «Память 🧠»: чтение и редактирование ARCHITECTURE.md /
-     DEVLOG.md / .ai-rules.md с коммитом в GitHub.
-   • «Книга проекта»: генерация PROJECT_CODEX.md через buildProjectCodex,
-     выгрузка файла (showSaveFilePicker / share / download) и коммит в репозиторий.
-   • Выдвижное меню ☰ и кнопки быстрого доступа в шапке.
+   • Вкладка «Файлы»: Sync, дерево, чтение/редактирование с сохранением
+     в GitHub, «＋ Новый файл», массовое удаление одним коммитом, снапшоты
+     с откатом и «Сбросить проект до нуля» (GitHub + purgeProjectData).
+   • Пустой репозиторий (404/409) — аккуратная плашка с кнопкой
+     «Инициализировать память», без красного баннера.
+   • «+ Файлы»: выбор файлов репозитория чекбоксами с точным весом
+     каждого файла в токенах и рублях до добавления в корзину чата.
+   • Шторка «Память 🧠»: просмотр/редактирование ARCHITECTURE.md,
+     DEVLOG.md, .ai-rules.md с коммитом в GitHub.
+   • «Книга проекта»: buildProjectCodex → экспорт по выбранному пути и
+     восстановление проекта из одного PROJECT_CODEX.md с разворачиванием
+     всех файлов на GitHub одним атомарным коммитом.
    ========================================================================= */
 
 import {
   listProjects,
+  listKeyProfiles,
   getProject,
-  saveProject,
+  updateProject,
   getKeyProfile,
   getActiveKeyId,
   createSnapshot,
   listSnapshots,
   deleteSnapshot,
-  purgeProjectData
+  purgeProjectData,
+  saveProject
 } from './db.js';
 
 import { copyToClipboard } from './net.js';
 import { validateFilesSyntax } from './parser.js';
+import { estimateFileWeight, resolveTariff, formatTokens, formatCost } from './economy.js';
 import {
   createGitHubClient,
   MEMORY_FILE_NAMES,
@@ -35,7 +41,13 @@ import {
   GitHubError
 } from './github.js';
 
-import { getChatState, switchView, setActiveProject } from './chat-ui.js';
+import {
+  getChatState,
+  switchView,
+  setActiveProject,
+  attachFilesFromRepo
+} from './chat-ui.js';
+
 import { openMindConstructor } from './settings-ui.js';
 import { openGuide } from './onboarding.js';
 
@@ -46,6 +58,15 @@ import { openGuide } from './onboarding.js';
 function toast(message, type = 'info', timeout) {
   if (window.MindForge && typeof window.MindForge.showToast === 'function') {
     window.MindForge.showToast(message, type, timeout);
+  }
+}
+
+function reportError(title, error) {
+  const detail = error && error.stack ? String(error.stack) : String(error && error.message ? error.message : error);
+  if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
+    window.MindForge.reportFatal(title, detail);
+  } else {
+    console.error(title, error);
   }
 }
 
@@ -74,6 +95,44 @@ function h(tag, attrs = {}, children = []) {
     }
   }
   return el;
+}
+
+function field(labelText, control, hint) {
+  const wrapper = h('div', { class: 'form-field' });
+  if (labelText) wrapper.appendChild(h('label', { text: labelText }));
+  wrapper.appendChild(control);
+  if (hint) wrapper.appendChild(h('div', { class: 'form-hint', text: hint }));
+  return wrapper;
+}
+
+/** Динамическое полноэкранное модальное окно (если нет в index.html). */
+function ensureModal(id, title) {
+  let modal = document.getElementById(id);
+  if (modal) return modal;
+
+  modal = h('div', {
+    id,
+    class: 'modal-overlay',
+    role: 'dialog',
+    'aria-modal': 'true'
+  });
+  const inner = h('div', { class: 'modal' });
+  const header = h('header', { class: 'modal-header' });
+  header.appendChild(h('h2', { class: 'modal-title', text: title }));
+  const closeBtn = h('button', {
+    class: 'icon-btn modal-close',
+    type: 'button',
+    'aria-label': 'Закрыть',
+    text: '✕'
+  });
+  closeBtn.addEventListener('click', () => { modal.hidden = true; });
+  header.appendChild(closeBtn);
+  const body = h('div', { class: 'modal-body v-form' });
+  inner.appendChild(header);
+  inner.appendChild(body);
+  modal.appendChild(inner);
+  document.body.appendChild(modal);
+  return modal;
 }
 
 /** Активный контекст: проект + профиль ключа + GitHub-клиент. */
@@ -121,14 +180,23 @@ function showContextNotice(container, ctx, extraText = '') {
   };
   const text = reasons[ctx.reason] || 'Недостаточно настроек для работы с GitHub.';
   container.appendChild(h('div', { class: 'form-hint', text: `${text} ${extraText}`.trim() }));
+  container.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '🚀 Открыть Мастер-путеводитель',
+      onclick: () => openGuide()
+    })
+  );
+}
 
-  const guideBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary',
-    text: '🚀 Открыть Мастер-путеводитель',
-    onclick: () => openGuide()
-  });
-  container.appendChild(guideBtn);
+/** Проверка: является ли ошибка «пустым репозиторием» (404/409). */
+function isEmptyRepoError(error) {
+  if (!error) return false;
+  if (error instanceof GitHubError) {
+    return error.status === 409 || error.status === 404;
+  }
+  return error.status === 409 || error.status === 404;
 }
 
 /* =========================================================================
@@ -146,15 +214,11 @@ export function bindDrawerMenu() {
   const drawer = document.getElementById('modal-drawer');
 
   if (openBtn && drawer) {
-    openBtn.addEventListener('click', () => {
-      drawer.hidden = false;
-    });
+    openBtn.addEventListener('click', () => { drawer.hidden = false; });
   }
-
   if (closeBtn && drawer) {
     closeBtn.addEventListener('click', hideDrawer);
   }
-
   if (drawer) {
     drawer.addEventListener('click', (event) => {
       if (event.target === drawer) hideDrawer();
@@ -166,52 +230,21 @@ export function bindDrawerMenu() {
     if (el) el.addEventListener('click', handler);
   };
 
-  on('drawer-item-guide', () => {
-    hideDrawer();
-    openGuide();
-  });
-
-  on('drawer-item-projects', () => {
-    hideDrawer();
-    switchView('projects');
-  });
-
-  on('drawer-item-minds', () => {
-    hideDrawer();
-    openMindConstructor();
-  });
-
-  on('drawer-item-files', () => {
-    hideDrawer();
-    switchView('files');
-  });
-
-  on('drawer-item-memory', () => {
-    hideDrawer();
-    openMemoryDrawer();
-  });
-
-  on('drawer-item-codex', () => {
-    hideDrawer();
-    openCodexModal();
-  });
-
-  on('drawer-item-pages', () => {
-    hideDrawer();
-    openGitHubPages();
-  });
-
-  on('drawer-item-settings', () => {
-    hideDrawer();
-    openMindConstructor();
-  });
-
+  // Первый пункт меню — Мастер-путеводитель (по требованию ТЗ)
+  on('drawer-item-guide', () => { hideDrawer(); openGuide(); });
+  on('drawer-item-projects', () => { hideDrawer(); switchView('projects'); });
+  on('drawer-item-minds', () => { hideDrawer(); openMindConstructor(); });
+  on('drawer-item-files', () => { hideDrawer(); switchView('files'); });
+  on('drawer-item-memory', () => { hideDrawer(); openMemoryDrawer(); });
+  on('drawer-item-codex', () => { hideDrawer(); openCodexModal(); });
+  on('drawer-item-pages', () => { hideDrawer(); openGitHubPages(); });
+  on('drawer-item-settings', () => { hideDrawer(); openMindConstructor(); });
   on('drawer-item-about', () => {
     hideDrawer();
     toast('MindForge v1.0.0 — автономная мобильная студия разработки', 'info', 4000);
   });
 
-  // Кнопки быстрого доступа в шапке
+  // Кнопки быстрого доступа в закреплённой шапке чата
   const memoryBtn = document.getElementById('btn-memory-drawer');
   if (memoryBtn) memoryBtn.addEventListener('click', openMemoryDrawer);
 
@@ -225,14 +258,14 @@ export function bindDrawerMenu() {
   if (pagesBtn) pagesBtn.addEventListener('click', openGitHubPages);
 }
 
+/** Живая ссылка GitHub Pages 🌐. */
 export function openGitHubPages() {
   getActiveContext().then(({ project }) => {
     if (!project || !project.owner || !project.repo) {
       toast('Сначала выберите проект с привязанным репозиторием', 'warning');
       return;
     }
-    const url = `https://${project.owner}.github.io/${project.repo}/`;
-    window.open(url, '_blank', 'noopener');
+    window.open(`https://${project.owner}.github.io/${project.repo}/`, '_blank', 'noopener');
   });
 }
 
@@ -243,8 +276,8 @@ export function openGitHubPages() {
 const filesState = {
   paths: [],
   selected: new Set(),
-  loading: false,
-  newFileMode: false
+  newFileMode: false,
+  deleteBtn: null
 };
 
 export async function refreshFilesView() {
@@ -274,44 +307,46 @@ export async function refreshFilesView() {
     return;
   }
 
+  // Панель действий
   const toolbar = h('div', { class: 'input-actions', style: 'padding:8px;flex-wrap:wrap;' });
 
-  const refreshBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-ghost btn-mini',
-    text: '🔄 Обновить',
-    onclick: () => refreshFilesView()
-  });
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      text: '🔄 Sync',
+      onclick: () => refreshFilesView()
+    })
+  );
 
-  const newFileBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-secondary btn-mini',
-    text: '＋ Новый файл',
-    onclick: () => {
-      filesState.newFileMode = !filesState.newFileMode;
-      refreshFilesView();
-    }
-  });
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: '＋ Новый файл',
+      onclick: () => {
+        filesState.newFileMode = !filesState.newFileMode;
+        refreshFilesView();
+      }
+    })
+  );
 
-  const deleteBtn = h('button', {
+  filesState.deleteBtn = h('button', {
     type: 'button',
     class: 'btn btn-danger-soft btn-mini',
     text: '🗑 Удалить выбранные (0)',
     onclick: handleMassDelete
   });
-  filesState.deleteBtn = deleteBtn;
+  toolbar.appendChild(filesState.deleteBtn);
 
-  const resetBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-danger btn-mini',
-    text: '♻️ Сбросить проект до нуля',
-    onclick: handleProjectReset
-  });
-
-  toolbar.appendChild(refreshBtn);
-  toolbar.appendChild(newFileBtn);
-  toolbar.appendChild(deleteBtn);
-  toolbar.appendChild(resetBtn);
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-danger btn-mini',
+      text: '♻️ Сбросить проект до нуля',
+      onclick: handleProjectReset
+    })
+  );
   view.appendChild(toolbar);
 
   if (filesState.newFileMode) {
@@ -324,35 +359,31 @@ export async function refreshFilesView() {
     style: 'flex:1 1 auto;min-height:0;overflow:auto;padding:0 8px 8px;'
   });
 
-  filesState.loading = true;
   let paths = [];
   try {
     paths = await ctx.client.listAllPaths();
   } catch (error) {
-    toast(`Не удалось загрузить дерево файлов: ${error.message}`, 'error');
+    // Пустой репозиторий (404/409) — НЕ красный баннер, а аккуратная плашка
+    if (isEmptyRepoError(error)) {
+      listWrap.appendChild(buildEmptyRepoPlate(ctx));
+      view.appendChild(listWrap);
+      return;
+    }
+    toast(`Не удалось загрузить дерево файлов: ${error.message}`, 'error', 5000);
   }
-  filesState.loading = false;
   filesState.paths = paths;
 
   if (!paths.length) {
-    listWrap.appendChild(
-      h('div', {
-        class: 'form-hint',
-        text: 'Репозиторий пуст — создайте первый файл кнопкой «＋ Новый файл».'
-      })
-    );
+    listWrap.appendChild(buildEmptyRepoPlate(ctx));
   } else {
     for (const path of paths) {
       listWrap.appendChild(buildFileRow(path, ctx));
     }
   }
-
   view.appendChild(listWrap);
 
-  // Снапшоты
-  const snapshotsSection = h('div', {
-    style: 'border-top:1px solid var(--border-1);padding:8px;'
-  });
+  // Снапшоты (Rollback)
+  const snapshotsSection = h('div', { style: 'border-top:1px solid var(--border-1);padding:8px;' });
   snapshotsSection.appendChild(h('h3', { class: 'settings-title', text: '🕑 Снимки (Rollback)' }));
 
   let snapshots = [];
@@ -364,16 +395,53 @@ export async function refreshFilesView() {
 
   if (!snapshots.length) {
     snapshotsSection.appendChild(
-      h('div', { class: 'form-hint', text: 'Снимков пока нет — они создаются автоматически перед коммитами из чата и при редактировании файлов.' })
+      h('div', {
+        class: 'form-hint',
+        text: 'Снимков пока нет — они создаются автоматически перед коммитами и при редактировании файлов.'
+      })
     );
   } else {
     for (const snapshot of snapshots.slice(0, 15)) {
       snapshotsSection.appendChild(buildSnapshotRow(snapshot, ctx));
     }
   }
-
   view.appendChild(snapshotsSection);
   updateDeleteButton();
+}
+
+/** Аккуратная плашка пустого репозитория с кнопкой «Инициализировать память». */
+function buildEmptyRepoPlate(ctx) {
+  const plate = h('div', { class: 'welcome-card', style: 'margin:16px auto;' });
+  plate.appendChild(h('div', { class: 'welcome-emoji', text: '🌱' }));
+  plate.appendChild(h('h2', { class: 'welcome-title', text: 'Репозиторий пуст' }));
+  plate.appendChild(
+    h('p', {
+      class: 'welcome-text',
+      text: 'Файлов ещё нет. Инициализируйте чистую память проекта — будут созданы ARCHITECTURE.md, DEVLOG.md и .ai-rules.md, и умы студии смогут работать с проектом.'
+    })
+  );
+
+  const initBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary',
+    text: '🧠 Инициализировать память',
+    onclick: async () => {
+      initBtn.disabled = true;
+      try {
+        await ctx.client.commitEntries(
+          Object.entries(CLEAN_PROJECT_FILES).map(([path, content]) => ({ path, content })),
+          'MindForge: инициализация чистой памяти проекта'
+        );
+        toast('Память проекта инициализирована ✓', 'success');
+        refreshFilesView();
+      } catch (error) {
+        toast(`Не удалось инициализировать память: ${error.message}`, 'error', 6000);
+        initBtn.disabled = false;
+      }
+    }
+  });
+  plate.appendChild(initBtn);
+  return plate;
 }
 
 function updateDeleteButton() {
@@ -397,11 +465,7 @@ function buildFileRow(path, ctx) {
     }
   });
 
-  const nameSpan = h('span', {
-    class: 'file-name',
-    text: path,
-    style: 'cursor:pointer;'
-  });
+  const nameSpan = h('span', { class: 'file-name', text: path, style: 'cursor:pointer;' });
   nameSpan.addEventListener('click', () => openFileEditor(path, false, ctx));
 
   row.appendChild(checkbox);
@@ -422,33 +486,35 @@ function buildNewFileForm(ctx) {
 
   const row = h('div', { class: 'paste-area-row' });
 
-  const createBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary',
-    text: 'Создать',
-    onclick: () => {
-      const path = input.value.trim().replace(/^\/+/, '');
-      if (!path) {
-        toast('Укажите путь файла', 'warning');
-        return;
+  row.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: 'Создать',
+      onclick: () => {
+        const path = input.value.trim().replace(/^\/+/, '');
+        if (!path) {
+          toast('Укажите путь файла', 'warning');
+          return;
+        }
+        filesState.newFileMode = false;
+        openFileEditor(path, true, ctx);
       }
-      filesState.newFileMode = false;
-      openFileEditor(path, true, ctx);
-    }
-  });
+    })
+  );
 
-  const cancelBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-ghost',
-    text: 'Отмена',
-    onclick: () => {
-      filesState.newFileMode = false;
-      refreshFilesView();
-    }
-  });
+  row.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      text: 'Отмена',
+      onclick: () => {
+        filesState.newFileMode = false;
+        refreshFilesView();
+      }
+    })
+  );
 
-  row.appendChild(createBtn);
-  row.appendChild(cancelBtn);
   form.appendChild(input);
   form.appendChild(row);
   return form;
@@ -461,43 +527,41 @@ function openFileEditor(path, isNew, ctx) {
   const modal = h('div', { class: 'modal' });
 
   const header = h('header', { class: 'modal-header' });
+  header.appendChild(h('h2', { class: 'modal-title', text: isNew ? `＋ ${path}` : `✏️ ${path}` }));
+
   header.appendChild(
-    h('h2', { class: 'modal-title', text: isNew ? `＋ ${path}` : `✏️ ${path}` })
+    h('button', {
+      class: 'btn btn-ghost btn-mini',
+      type: 'button',
+      text: '🔍 Проверить',
+      onclick: () => {
+        const result = validateFilesSyntax([{ path, content: textarea.value }]);
+        if (result.ok) {
+          toast('Синтаксис корректен ✓', 'success');
+        } else {
+          const err = result.errors[0];
+          toast(
+            `Ошибка: ${err.path}${err.error && err.error.line ? ` строка ${err.error.line}` : ''}: ${err.error.message}`,
+            'error',
+            6000
+          );
+        }
+      }
+    })
   );
 
-  const closeBtn = h('button', {
-    class: 'icon-btn modal-close',
-    type: 'button',
-    text: '✕',
-    'aria-label': 'Закрыть',
-    onclick: () => overlay.remove()
-  });
-
-  const validateBtn = h('button', {
-    class: 'btn btn-ghost btn-mini',
-    type: 'button',
-    text: '🔍 Проверить',
-    onclick: () => {
-      const result = validateFilesSyntax([{ path, content: textarea.value }]);
-      if (result.ok) {
-        toast('Синтаксис корректен ✓', 'success');
-      } else {
-        const err = result.errors[0];
-        toast(
-          `Ошибка: ${err.path}${err.error && err.error.line ? ` строка ${err.error.line}` : ''}: ${err.error.message}`,
-          'error',
-          6000
-        );
-      }
-    }
-  });
-
-  header.appendChild(validateBtn);
-  header.appendChild(closeBtn);
+  header.appendChild(
+    h('button', {
+      class: 'icon-btn modal-close',
+      type: 'button',
+      'aria-label': 'Закрыть',
+      text: '✕',
+      onclick: () => overlay.remove()
+    })
+  );
 
   const body = h('div', { class: 'modal-body modal-body-flush' });
   const textarea = h('textarea', { class: 'editor-fullscreen', spellcheck: 'false' });
-  textarea.value = isNew ? '' : '';
   body.appendChild(textarea);
 
   const footer = h('div', {
@@ -505,24 +569,25 @@ function openFileEditor(path, isNew, ctx) {
     style: 'padding:8px;background:#10131B;border-top:1px solid var(--border-1);'
   });
 
-  const saveBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary',
-    text: '💾 Сохранить и запушить',
-    onclick: async () => {
-      await saveEditedFile(path, textarea.value, ctx, overlay);
-    }
-  });
+  footer.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '💾 Сохранить в GitHub',
+      onclick: async () => {
+        await saveEditedFile(path, textarea.value, ctx, overlay);
+      }
+    })
+  );
 
-  const cancelBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-ghost',
-    text: 'Отмена',
-    onclick: () => overlay.remove()
-  });
-
-  footer.appendChild(saveBtn);
-  footer.appendChild(cancelBtn);
+  footer.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      text: 'Отмена',
+      onclick: () => overlay.remove()
+    })
+  );
 
   modal.appendChild(header);
   modal.appendChild(body);
@@ -530,7 +595,6 @@ function openFileEditor(path, isNew, ctx) {
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
 
-  // Загружаем существующее содержимое
   if (!isNew) {
     ctx.client
       .getFile(path)
@@ -544,34 +608,28 @@ function openFileEditor(path, isNew, ctx) {
 }
 
 async function saveEditedFile(path, content, ctx, overlay) {
+  // Предупреждение при ошибке синтаксиса ДО отправки в GitHub
   const validation = validateFilesSyntax([{ path, content }]);
   if (!validation.ok) {
     const err = validation.errors[0];
-    toast(
-      `Синтаксическая ошибка в ${err.path}${err.error && err.error.line ? ` (строка ${err.error.line})` : ''}: ${err.error.message}`,
-      'error',
-      6000
+    const confirmed = window.confirm(
+      `⚠️ В файле ${err.path}${err.error && err.error.line ? ` (строка ${err.error.line})` : ''} синтаксическая ошибка:\n${err.error.message}\n\nВсё равно запушить в GitHub?`
     );
-    return;
+    if (!confirmed) return;
   }
 
   try {
-    // Снимок текущей версии перед коммитом
     const existing = await ctx.client.getFile(path);
     if (existing) {
       await createSnapshot(ctx.project.id, [{ path, content: existing.content }], `Перед редактированием ${path}`);
     }
 
-    await ctx.client.commitEntries(
-      [{ path, content }],
-      `MindForge: редактирование файла ${path}`
-    );
-
+    await ctx.client.commitEntries([{ path, content }], `MindForge: редактирование файла ${path}`);
     toast(`Файл «${path}» сохранён и запушен`, 'success');
     overlay.remove();
     refreshFilesView();
   } catch (error) {
-    toast(`Не удалось сохранить файл: ${error.message}`, 'error');
+    toast(`Не удалось сохранить файл: ${error.message}`, 'error', 6000);
   }
 }
 
@@ -594,7 +652,6 @@ async function handleMassDelete() {
   }
 
   try {
-    // Снимок удаляемых файлов
     const snapshotFiles = [];
     for (const path of paths) {
       const file = await ctx.client.getFile(path);
@@ -608,7 +665,7 @@ async function handleMassDelete() {
     toast(`Удалено файлов: ${paths.length}`, 'success');
     refreshFilesView();
   } catch (error) {
-    toast(`Ошибка удаления: ${error.message}`, 'error');
+    toast(`Ошибка удаления: ${error.message}`, 'error', 6000);
   }
 }
 
@@ -620,9 +677,12 @@ async function handleProjectReset() {
   }
 
   const confirmed = window.confirm(
-    '⚠️ Полный сброс проекта до нуля?\n\nРепозиторий на GitHub будет очищен до чистого листа (останутся только ARCHITECTURE.md, DEVLOG.md и .ai-rules.md), а ВСЕ ветки чатов и снимки в памяти приложения будут удалены безвозвратно.'
+    '⚠️ Полный сброс проекта до нуля?\n\nДерево ветки на GitHub будет атомарно перезаписано на чистые ARCHITECTURE.md, DEVLOG.md и .ai-rules.md, а ВСЕ старые ветки чатов, снимки и кэш этого проекта будут удалены из памяти приложения безвозвратно.'
   );
   if (!confirmed) return;
+
+  const second = window.confirm('Повторное подтверждение: действие необратимо. Продолжить?');
+  if (!second) return;
 
   try {
     toast('Сбрасываем репозиторий на GitHub…', 'info', 4000);
@@ -647,10 +707,10 @@ async function handleProjectReset() {
     const restored = await saveProject(projectSnapshot);
 
     await setActiveProject(restored.id);
-    toast('Проект полностью сброшен до нуля', 'success');
+    toast('Проект полностью сброшен до нуля ✓', 'success');
     refreshFilesView();
   } catch (error) {
-    toast(`Ошибка сброса проекта: ${error.message}`, 'error');
+    toast(`Ошибка сброса проекта: ${error.message}`, 'error', 6000);
   }
 }
 
@@ -668,46 +728,42 @@ function buildSnapshotRow(snapshot, ctx) {
     })
   );
   info.appendChild(
-    h('div', {
-      class: 'form-hint',
-      text: new Date(snapshot.createdAt).toLocaleString('ru-RU')
-    })
+    h('div', { class: 'form-hint', text: new Date(snapshot.createdAt).toLocaleString('ru-RU') })
   );
 
   const actions = h('div', { class: 'paste-area-row' });
 
-  const rollbackBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-warning btn-mini',
-    text: '⏪ Откатить',
-    onclick: async () => {
-      const confirmed = window.confirm(
-        'Откатить проект к этому снимку? Текущие изменения будут заменены.'
-      );
-      if (!confirmed) return;
-
-      try {
-        await ctx.client.rollbackToSnapshot(snapshot, 'MindForge: откат к снимку');
-        toast('Проект откачен к снимку', 'success');
-        refreshFilesView();
-      } catch (error) {
-        toast(`Ошибка отката: ${error.message}`, 'error');
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-warning btn-mini',
+      text: '⏪ Откатить',
+      onclick: async () => {
+        const confirmed = window.confirm('Откатить проект к этому снимку? Текущие изменения будут заменены.');
+        if (!confirmed) return;
+        try {
+          await ctx.client.rollbackToSnapshot(snapshot, 'MindForge: откат к снимку');
+          toast('Проект откачен к снимку ✓', 'success');
+          refreshFilesView();
+        } catch (error) {
+          toast(`Ошибка отката: ${error.message}`, 'error');
+        }
       }
-    }
-  });
+    })
+  );
 
-  const deleteBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-ghost btn-mini',
-    text: '✕',
-    onclick: async () => {
-      await deleteSnapshot(snapshot.id);
-      refreshFilesView();
-    }
-  });
-
-  actions.appendChild(rollbackBtn);
-  actions.appendChild(deleteBtn);
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      text: '✕',
+      'aria-label': 'Удалить снимок',
+      onclick: async () => {
+        await deleteSnapshot(snapshot.id);
+        refreshFilesView();
+      }
+    })
+  );
 
   row.appendChild(info);
   row.appendChild(actions);
@@ -715,7 +771,148 @@ function buildSnapshotRow(snapshot, ctx) {
 }
 
 /* =========================================================================
-   4. Шторка «Память 🧠» (ARCHITECTURE.md / DEVLOG.md / .ai-rules.md)
+   4. Модальное окно «+ Файлы» — корзина контекста из файлов репозитория
+   ========================================================================= */
+
+export async function openRepoFilesPicker() {
+  const ctx = await getActiveContext();
+  if (ctx.reason) {
+    toast(
+      ctx.reason === 'no-project'
+        ? 'Сначала выберите проект'
+        : 'Нет доступа к GitHub — проверьте профиль ключа',
+      'warning'
+    );
+    return;
+  }
+
+  const modal = ensureModal('modal-repo-files', '📂 + Файлы в корзину контекста');
+  const body = modal.querySelector('.modal-body');
+  body.innerHTML = '';
+  modal.hidden = false;
+
+  body.appendChild(
+    h('p', {
+      class: 'form-hint',
+      text: 'Выберите файлы репозитория — вес каждого файла в токенах и рублях будет показан до добавления в корзину чата.'
+    })
+  );
+
+  const loading = h('div', { class: 'form-hint', text: '⏳ Загружаем дерево файлов…' });
+  body.appendChild(loading);
+
+  let paths = [];
+  try {
+    paths = await ctx.client.listAllPaths();
+  } catch (error) {
+    if (isEmptyRepoError(error)) {
+      body.innerHTML = '';
+      body.appendChild(buildEmptyRepoPlate(ctx));
+      return;
+    }
+    body.innerHTML = '';
+    body.appendChild(h('div', { class: 'form-hint', text: `Ошибка загрузки: ${error.message}` }));
+    return;
+  }
+  loading.remove();
+
+  if (!paths.length) {
+    body.appendChild(buildEmptyRepoPlate(ctx));
+    return;
+  }
+
+  const tariff = await resolveTariff(getActiveKeyId(), getChatState() ? getChatState().activeTariffId : 'econom');
+
+  const listWrap = h('div', { class: 'view', style: 'overflow:auto;max-height:46vh;' });
+  const checkedMap = new Map(); // path -> content
+
+  const weightLine = h('div', { class: 'form-hint', style: 'margin-top:6px;', text: 'Выбрано: 0 файлов · 0 токенов · 0 ₽' });
+
+  const updateWeightLine = () => {
+    let tokens = 0;
+    let cost = 0;
+    for (const [, content] of checkedMap) {
+      const weight = estimateFileWeight(content, tariff);
+      tokens += weight.tokens;
+      cost += weight.cost;
+    }
+    weightLine.textContent = `Выбрано: ${checkedMap.size} файл(ов) · ${formatTokens(tokens)} токенов · ${formatCost(cost)}`;
+  };
+
+  for (const path of paths) {
+    const row = h('label', { class: 'toggle-row', style: 'padding:5px 2px;' });
+    const checkbox = h('input', { type: 'checkbox', class: 'toggle-checkbox' });
+    const nameSpan = h('span', { class: 'file-name', text: path });
+    const weightSpan = h('span', { class: 'file-size', text: '' });
+
+    checkbox.addEventListener('change', async () => {
+      if (checkbox.checked) {
+        try {
+          const file = await ctx.client.getFile(path);
+          if (!file) {
+            toast(`Файл «${path}» не читается`, 'warning');
+            checkbox.checked = false;
+            return;
+          }
+          checkedMap.set(path, file.content);
+          const weight = estimateFileWeight(file.content, tariff);
+          weightSpan.textContent = `${formatTokens(weight.tokens)} · ${formatCost(weight.cost)}`;
+        } catch (error) {
+          toast(`Не удалось прочитать «${path}»: ${error.message}`, 'error');
+          checkbox.checked = false;
+        }
+      } else {
+        checkedMap.delete(path);
+        weightSpan.textContent = '';
+      }
+      updateWeightLine();
+    });
+
+    row.appendChild(checkbox);
+    row.appendChild(nameSpan);
+    row.appendChild(weightSpan);
+    listWrap.appendChild(row);
+  }
+
+  body.appendChild(listWrap);
+  body.appendChild(weightLine);
+
+  const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;' });
+
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary',
+      text: '🧺 Добавить в корзину контекста',
+      onclick: async () => {
+        if (!checkedMap.size) {
+          toast('Выберите хотя бы один файл', 'warning');
+          return;
+        }
+        const files = [...checkedMap.entries()].map(([path, content]) => ({ path, content }));
+        await attachFilesFromRepo(files);
+        modal.hidden = true;
+        toast(`В корзину добавлено файлов: ${files.length}`, 'success');
+        switchView('chat');
+      }
+    })
+  );
+
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost',
+      text: 'Отмена',
+      onclick: () => { modal.hidden = true; }
+    })
+  );
+
+  body.appendChild(actions);
+  updateWeightLine();
+}
+
+/* =========================================================================
+   5. Шторка «Память проекта 🧠»
    ========================================================================= */
 
 const memoryState = {
@@ -733,29 +930,56 @@ export async function openMemoryDrawer() {
 
 async function loadMemoryFiles() {
   const content = document.getElementById('memory-doc-content');
-  const tabs = document.getElementById('memory-doc-tabs');
-  if (!content || !tabs) return;
+  if (!content) return;
 
   content.innerHTML = '';
-  const ctx = await getActiveContext();
-
   renderMemoryTabs();
 
+  const ctx = await getActiveContext();
   if (ctx.reason) {
     showContextNotice(content, ctx);
     return;
   }
 
-  content.appendChild(h('div', { class: 'form-hint', text: 'Загрузка памяти проекта…' }));
+  content.appendChild(h('div', { class: 'form-hint', text: '⏳ Загружаем память проекта…' }));
 
   try {
     memoryState.files = await ctx.client.getMemoryFiles();
     memoryState.editing = false;
     renderMemoryDoc();
   } catch (error) {
+    if (isEmptyRepoError(error)) {
+      content.innerHTML = '';
+      content.appendChild(
+        h('div', {
+          class: 'form-hint',
+          text: 'Репозиторий пуст — память проекта ещё не создана.'
+        })
+      );
+      content.appendChild(
+        h('button', {
+          type: 'button',
+          class: 'btn btn-primary',
+          text: '🧠 Инициализировать память',
+          onclick: async () => {
+            try {
+              await ctx.client.commitEntries(
+                Object.entries(CLEAN_PROJECT_FILES).map(([path, contentText]) => ({ path, content: contentText })),
+                'MindForge: инициализация памяти проекта'
+              );
+              toast('Память инициализирована ✓', 'success');
+              loadMemoryFiles();
+            } catch (err) {
+              toast(`Ошибка инициализации: ${err.message}`, 'error');
+            }
+          }
+        })
+      );
+      return;
+    }
     content.innerHTML = '';
     content.appendChild(
-      h('div', { class: 'form-hint', text: `Не удалось загрузить память проекта: ${error.message}` })
+      h('div', { class: 'form-hint', text: `Не удалось загрузить память: ${error.message}` })
     );
   }
 }
@@ -763,10 +987,8 @@ async function loadMemoryFiles() {
 function renderMemoryTabs() {
   const tabs = document.getElementById('memory-doc-tabs');
   if (!tabs) return;
-
   tabs.querySelectorAll('.doc-tab').forEach((tab) => {
-    const isActive = tab.getAttribute('data-doc') === memoryState.activeDoc;
-    tab.classList.toggle('active', isActive);
+    tab.classList.toggle('active', tab.getAttribute('data-doc') === memoryState.activeDoc);
   });
 }
 
@@ -780,28 +1002,30 @@ function renderMemoryDoc() {
 
   const toolbar = h('div', { class: 'paste-area-row', style: 'margin-bottom:8px;' });
 
-  const editBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-secondary btn-mini',
-    text: memoryState.editing ? '👁 Просмотр' : '✏️ Редактировать',
-    onclick: () => {
-      memoryState.editing = !memoryState.editing;
-      renderMemoryDoc();
-    }
-  });
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: memoryState.editing ? '👁 Просмотр' : '✏️ Редактировать',
+      onclick: () => {
+        memoryState.editing = !memoryState.editing;
+        renderMemoryDoc();
+      }
+    })
+  );
 
-  const copyBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-ghost btn-mini',
-    text: '📋 Копировать',
-    onclick: async () => {
-      const ok = await copyToClipboard(text || '');
-      toast(ok ? 'Скопировано' : 'Не удалось скопировать', ok ? 'success' : 'error');
-    }
-  });
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      text: '📋 Копировать',
+      onclick: async () => {
+        const ok = await copyToClipboard(text || '');
+        toast(ok ? 'Скопировано' : 'Не удалось скопировать', ok ? 'success' : 'error');
+      }
+    })
+  );
 
-  toolbar.appendChild(editBtn);
-  toolbar.appendChild(copyBtn);
   content.appendChild(toolbar);
 
   if (memoryState.editing) {
@@ -814,39 +1038,36 @@ function renderMemoryDoc() {
 
     const saveRow = h('div', { class: 'paste-area-row', style: 'margin:8px 0;' });
 
-    const saveBtn = h('button', {
-      type: 'button',
-      class: 'btn btn-primary',
-      text: '💾 Сохранить и запушить',
-      onclick: async () => {
-        await saveMemoryDoc(docName, textarea.value);
-      }
-    });
+    saveRow.appendChild(
+      h('button', {
+        type: 'button',
+        class: 'btn btn-primary',
+        text: '💾 Сохранить и запушить',
+        onclick: async () => {
+          await saveMemoryDoc(docName, textarea.value);
+        }
+      })
+    );
 
-    const cancelBtn = h('button', {
-      type: 'button',
-      class: 'btn btn-ghost',
-      text: 'Отмена',
-      onclick: () => {
-        memoryState.editing = false;
-        renderMemoryDoc();
-      }
-    });
-
-    saveRow.appendChild(saveBtn);
-    saveRow.appendChild(cancelBtn);
+    saveRow.appendChild(
+      h('button', {
+        type: 'button',
+        class: 'btn btn-ghost',
+        text: 'Отмена',
+        onclick: () => {
+          memoryState.editing = false;
+          renderMemoryDoc();
+        }
+      })
+    );
 
     content.appendChild(textarea);
     content.appendChild(saveRow);
     return;
   }
 
-  const pre = h('pre', {
-    class: 'doc-content',
-    style: 'white-space:pre-wrap;padding:4px;'
-  });
-  pre.textContent =
-    text || 'Файл отсутствует в репозитории. Нажмите «✏️ Редактировать», чтобы создать его.';
+  const pre = h('pre', { class: 'doc-content', style: 'white-space:pre-wrap;padding:4px;' });
+  pre.textContent = text || 'Файл отсутствует. Нажмите «✏️ Редактировать», чтобы создать его.';
   content.appendChild(pre);
 }
 
@@ -871,21 +1092,17 @@ async function saveMemoryDoc(docName, contentText) {
     memoryState.files[docName] = contentText;
     memoryState.editing = false;
     renderMemoryDoc();
-    toast(`${docName} сохранён и запушен`, 'success');
+    toast(`${docName} сохранён и запушен ✓`, 'success');
   } catch (error) {
     toast(`Не удалось сохранить ${docName}: ${error.message}`, 'error');
   }
 }
 
 /* =========================================================================
-   5. «Книга проекта / Мастер-архив (PROJECT_CODEX.md)»
+   6. «Книга проекта / Мастер-Архив (PROJECT_CODEX.md)»
    ========================================================================= */
 
-const codexState = {
-  text: '',
-  generatedAt: null,
-  commitBtn: null
-};
+const codexState = { text: '', generatedAt: null };
 
 export async function openCodexModal() {
   const modal = document.getElementById('modal-codex');
@@ -924,7 +1141,7 @@ async function generateCodex() {
 
   setCodexStatus('⏳ Читаем все файлы репозитория и память проекта…');
   content.innerHTML = '';
-  content.appendChild(h('div', { class: 'form-hint', text: 'Сборка мастер-архива может занять до минуты — читаются все текстовые файлы кода…' }));
+  content.appendChild(h('div', { class: 'form-hint', text: 'Сборка мастер-архива может занять до минуты…' }));
 
   try {
     const codex = await ctx.client.buildProjectCodex(ctx.project, null);
@@ -932,12 +1149,11 @@ async function generateCodex() {
     codexState.generatedAt = new Date().toLocaleString('ru-RU');
     renderCodexContent();
     setCodexStatus(`PROJECT_CODEX.md · ${formatBytes(codex.length)} · готов`);
-    toast('Мастер-архив собран', 'success');
+    toast('Мастер-архив собран ✓', 'success');
   } catch (error) {
     content.innerHTML = '';
     content.appendChild(h('div', { class: 'form-hint', text: `Ошибка сборки: ${error.message}` }));
     setCodexStatus('Ошибка сборки кодекса');
-    toast(`Не удалось собрать кодекс: ${error.message}`, 'error');
   }
 }
 
@@ -976,7 +1192,7 @@ async function exportCodexToFile() {
         const writable = await handle.createWritable();
         await writable.write(text);
         await writable.close();
-        toast('Мастер-архив сохранён в выбранный файл', 'success');
+        toast('Мастер-архив сохранён в выбранный файл ✓', 'success');
         return;
       } catch (error) {
         if (error.name === 'AbortError') {
@@ -997,7 +1213,7 @@ async function exportCodexToFile() {
             title: 'PROJECT_CODEX.md',
             text: 'Мастер-архив проекта MindForge'
           });
-          toast('Мастер-архив передан через «Поделиться»', 'success');
+          toast('Мастер-архив передан через «Поделиться» ✓', 'success');
           return;
         }
       } catch (error) {
@@ -1008,7 +1224,7 @@ async function exportCodexToFile() {
       }
     }
 
-    // 3) Скачивание
+    // 3) Скачивание файла
     const blob = new Blob([text], { type: 'text/markdown' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1018,38 +1234,161 @@ async function exportCodexToFile() {
     link.click();
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast('Файл PROJECT_CODEX.md скачан', 'success');
+    toast('Файл PROJECT_CODEX.md скачан ✓', 'success');
   } catch (error) {
     toast(`Ошибка экспорта: ${error.message}`, 'error');
   }
 }
 
-async function commitCodexToRepo() {
-  const text = await ensureCodexText();
-  if (!text) {
-    toast('Сначала соберите кодекс', 'warning');
+/* ---------- Восстановление проекта из PROJECT_CODEX.md ---------- */
+
+/** Парсер PROJECT_CODEX.md: Паспорт проекта + вшитые блоки кода. */
+export function parseProjectCodex(text) {
+  const source = String(text ?? '');
+  const lines = source.split('\n');
+
+  const passportRow = (label) => {
+    const re = new RegExp(`\\|\\s*${label}\\s*\\|\\s*(.+?)\\s*\\|`);
+    const match = re.exec(source);
+    return match ? match[1].trim() : '';
+  };
+
+  const passport = {
+    name: passportRow('Название'),
+    repo: passportRow('Репозиторий'),
+    branch: passportRow('Ветка'),
+    platform: passportRow('Платформа'),
+    stack: passportRow('Стек'),
+    constraints: passportRow('Ограничения')
+  };
+
+  // Блоки кода: «### 📄 `path`» + fence
+  const files = {};
+  const headerRe = /^###\s*📄\s*`([^`]+)`\s*$/;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = headerRe.exec(lines[i]);
+    if (!match) continue;
+
+    const path = match[1].trim().replace(/\\`/g, '`');
+
+    // Ищем открывающий fence после заголовка
+    let fenceLine = -1;
+    for (let j = i + 1; j < Math.min(i + 6, lines.length); j += 1) {
+      if (/^`{3,}/.test(lines[j])) {
+        fenceLine = j;
+        break;
+      }
+    }
+    if (fenceLine === -1) continue;
+
+    const fence = lines[fenceLine].match(/^(`{3,})/)[1];
+
+    // Ищем закрывающий fence той же длины
+    let endLine = -1;
+    for (let j = fenceLine + 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === fence) {
+        endLine = j;
+        break;
+      }
+    }
+    if (endLine === -1) continue;
+
+    files[path] = lines.slice(fenceLine + 1, endLine).join('\n');
+    i = endLine;
+  }
+
+  return { passport, files };
+}
+
+async function restoreFromCodex(file) {
+  let text;
+  try {
+    text = await file.text();
+  } catch (error) {
+    toast(`Не удалось прочитать файл: ${error.message}`, 'error');
     return;
   }
 
-  const ctx = await getActiveContext();
-  if (ctx.reason) {
-    toast('Нет доступа к GitHub', 'warning');
+  if (!text.includes('PROJECT_CODEX.md')) {
+    toast('Это не файл PROJECT_CODEX.md MindForge', 'error');
     return;
   }
+
+  const parsed = parseProjectCodex(text);
+  const fileCount = Object.keys(parsed.files).length;
+
+  if (!fileCount) {
+    toast('В архиве не найдено блоков исходного кода', 'error');
+    return;
+  }
+
+  const activeKeyId = getActiveKeyId();
+  if (!activeKeyId) {
+    toast('Сначала настройте профиль ключа в «Умы и Ключи»', 'warning', 5000);
+    return;
+  }
+
+  const repoParts = (parsed.passport.repo || '').split('/');
+  const owner = (repoParts[0] || '').trim();
+  const repo = (repoParts[1] || '').trim();
 
   try {
-    await ctx.client.commitEntries(
-      [{ path: 'PROJECT_CODEX.md', content: text }],
-      'MindForge: обновление мастер-архива PROJECT_CODEX.md'
+    // Создаём профиль проекта в IndexedDB с восстановленным Паспортом
+    const project = await saveProject({
+      name: parsed.passport.name || 'Восстановленный проект',
+      owner,
+      repo,
+      branch: parsed.passport.branch || 'main',
+      keyId: activeKeyId,
+      passport: {
+        platform: parsed.passport.platform,
+        stack: parsed.passport.stack,
+        constraints: parsed.passport.constraints
+      }
+    });
+
+    await setActiveProject(project.id);
+
+    const confirmed = window.confirm(
+      `✅ Проект «${project.name}» восстановлен в приложении.\n\nНайдено файлов: ${fileCount}.\n\n🚀 Развернуть все файлы проекта на GitHub одним атомарным коммитом?`
     );
-    toast('PROJECT_CODEX.md запушен в репозиторий', 'success');
+    if (!confirmed) {
+      switchView('chat');
+      return;
+    }
+
+    const profile = await getKeyProfile(activeKeyId);
+    if (!profile || !profile.githubToken) {
+      toast('В профиле ключа нет GitHub-токена — добавьте его и повторите разворачивание из «Файлы»', 'warning', 6000);
+      return;
+    }
+
+    if (!owner || !repo) {
+      toast('В архиве не указан репозиторий — укажите owner/repo в Паспорте на вкладке «Проекты» и повторите', 'warning', 6000);
+      switchView('projects');
+      return;
+    }
+
+    const client = createGitHubClient({
+      token: profile.githubToken,
+      owner,
+      repo,
+      branch: parsed.passport.branch || 'main'
+    });
+
+    const entries = Object.entries(parsed.files).map(([path, content]) => ({ path, content }));
+    await client.commitEntries(entries, 'MindForge: разворачивание проекта из PROJECT_CODEX.md');
+
+    toast(`🚀 Проект развёрнут на GitHub: ${fileCount} файлов одним коммитом ✓`, 'success', 6000);
+    switchView('chat');
   } catch (error) {
-    toast(`Не удалось запушить кодекс: ${error.message}`, 'error');
+    toast(`Ошибка восстановления: ${error.message}`, 'error', 6000);
   }
 }
 
 /* =========================================================================
-   6. Экран «Проекты»
+   7. Вкладка «Проекты»: список + редактирование Паспорта на лету
    ========================================================================= */
 
 export async function renderProjectsView() {
@@ -1061,13 +1400,33 @@ export async function renderProjectsView() {
   const toolbar = h('div', { class: 'modal-toolbar' });
   toolbar.appendChild(h('span', { class: 'toolbar-status', text: 'Проекты MindForge' }));
 
-  const newBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary btn-mini',
-    text: '🚀 Новый проект',
-    onclick: () => openGuide()
-  });
-  toolbar.appendChild(newBtn);
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-mini',
+      text: '🚀 Новый проект',
+      onclick: () => openGuide()
+    })
+  );
+
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: '📥 Восстановить из PROJECT_CODEX.md',
+      onclick: () => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.md,text/markdown';
+        input.addEventListener('change', () => {
+          const file = input.files && input.files[0];
+          if (file) restoreFromCodex(file);
+        });
+        input.click();
+      }
+    })
+  );
+
   view.appendChild(toolbar);
 
   let projects = [];
@@ -1087,74 +1446,170 @@ export async function renderProjectsView() {
     empty.appendChild(
       h('p', {
         class: 'welcome-text',
-        text: 'Создайте первый проект через Мастер-путеводитель — он проведёт вас от ключа до Паспорта проекта.'
+        text: 'Создайте первый проект через Мастер-путеводитель — он проведёт от ключа до Паспорта проекта за 5 шагов.'
       })
     );
     list.appendChild(empty);
   } else {
+    let keyProfiles = [];
+    try {
+      keyProfiles = await listKeyProfiles();
+    } catch {
+      keyProfiles = [];
+    }
+
     const chat = getChatState();
     for (const project of projects) {
-      list.appendChild(buildProjectRow(project, chat && chat.activeProjectId));
+      list.appendChild(buildProjectCard(project, chat ? chat.activeProjectId : null, keyProfiles));
     }
   }
 
   view.appendChild(list);
 }
 
-function buildProjectRow(project, activeProjectId) {
+function buildProjectCard(project, activeProjectId, keyProfiles) {
   const isActive = project.id === activeProjectId;
 
-  const row = h('div', {
+  const card = h('div', {
     class: 'file-card',
-    style: isActive ? 'border-color:var(--accent);' : 'margin:8px 0;'
+    style: isActive ? 'border-color:var(--accent);margin:8px 0;' : 'margin:8px 0;'
   });
 
   const header = h('div', { class: 'file-card-header' });
   header.appendChild(
+    h('span', { class: 'file-name', text: project.name || 'Безымянный проект', style: 'font-weight:600;' })
+  );
+  header.appendChild(
     h('span', {
-      class: 'file-name',
-      text: project.name || 'Безымянный проект',
-      style: 'font-weight:600;'
+      class: `syntax-state ${isActive ? 'syntax-ok' : 'syntax-warn'}`,
+      text: isActive ? '● активен' : '○'
     })
   );
+  card.appendChild(header);
 
-  const badge = h('span', {
-    class: `syntax-state ${isActive ? 'syntax-ok' : 'syntax-warn'}`,
-    text: isActive ? '● активен' : '○'
-  });
-  header.appendChild(badge);
-
-  const info = h('div', { style: 'padding:8px 10px;' });
-  info.appendChild(
+  card.appendChild(
     h('div', {
       class: 'form-hint',
+      style: 'padding:4px 10px;',
       text: `${project.owner || '—'}/${project.repo || '—'} · ветка ${project.branch || 'main'} · ${(project.passport && project.passport.platform) || 'платформа не задана'}`
     })
   );
 
-  const actions = h('div', { class: 'paste-area-row', style: 'padding:0 10px 8px;' });
+  const actions = h('div', { class: 'paste-area-row', style: 'padding:0 10px 8px;flex-wrap:wrap;' });
 
-  const openBtn = h('button', {
-    type: 'button',
-    class: 'btn btn-primary btn-mini',
-    text: 'Открыть',
-    onclick: async () => {
-      await setActiveProject(project.id);
-      switchView('chat');
-      toast(`Проект «${project.name}» открыт`, 'success');
-    }
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-mini',
+      text: 'Открыть',
+      onclick: async () => {
+        await setActiveProject(project.id);
+        switchView('chat');
+        toast(`Проект «${project.name}» открыт`, 'success');
+      }
+    })
+  );
+
+  // Кнопка редактирования Паспорта на лету
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: '✏️ Паспорт',
+      onclick: () => {
+        passportForm.hidden = !passportForm.hidden;
+      }
+    })
+  );
+  card.appendChild(actions);
+
+  // -------- Форма Паспорта (мгновенное сохранение) --------
+  const passportForm = h('div', {
+    class: 'paste-area',
+    style: 'margin:0 10px 10px;',
+    hidden: true
   });
 
-  actions.appendChild(openBtn);
+  passportForm.appendChild(h('div', { class: 'paste-area-label', text: 'Паспорт проекта (редактируется на лету):' }));
 
-  row.appendChild(header);
-  row.appendChild(info);
-  row.appendChild(actions);
-  return row;
+  const platformInput = h('input', {
+    type: 'text',
+    value: (project.passport && project.passport.platform) || '',
+    placeholder: 'Например: Android APK (Capacitor)',
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+
+  const stackInput = h('input', {
+    type: 'text',
+    value: (project.passport && project.passport.stack) || '',
+    placeholder: 'Стек: HTML5, CSS3, Vanilla JS ES6+, Capacitor v6',
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+
+  const constraintsArea = h('textarea', {
+    rows: 2,
+    placeholder: 'Ключевые ограничения проекта',
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);resize:vertical;'
+  });
+  constraintsArea.value = (project.passport && project.passport.constraints) || '';
+
+  const branchInput = h('input', {
+    type: 'text',
+    value: project.branch || 'main',
+    placeholder: 'main',
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+
+  const keySelect = h('select', {
+    style: 'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);'
+  });
+  keySelect.appendChild(h('option', { value: '', text: '— ключ не привязан —' }));
+  for (const profile of keyProfiles) {
+    const opt = h('option', { value: profile.id, text: profile.name });
+    if (profile.id === project.keyId) opt.selected = true;
+    keySelect.appendChild(opt);
+  }
+
+  passportForm.appendChild(field('Платформа', platformInput));
+  passportForm.appendChild(field('Стек', stackInput));
+  passportForm.appendChild(field('Ключевые ограничения', constraintsArea));
+  passportForm.appendChild(field('Ветка GitHub', branchInput));
+  passportForm.appendChild(field('Привязка ключа (keyId)', keySelect, 'Токен и настройки шлюза берутся из выбранного профиля ключа.'));
+
+  const saveRow = h('div', { class: 'paste-area-row' });
+
+  const saveBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-mini',
+    text: '💾 Сохранить Паспорт',
+    onclick: async () => {
+      try {
+        await updateProject(project.id, {
+          passport: {
+            platform: platformInput.value.trim(),
+            stack: stackInput.value.trim(),
+            constraints: constraintsArea.value.trim()
+          },
+          branch: branchInput.value.trim() || 'main',
+          keyId: keySelect.value || null
+        });
+        toast('Паспорт проекта сохранён — умы учитывают новую платформу', 'success');
+        passportForm.hidden = true;
+        renderProjectsView();
+      } catch (error) {
+        toast(`Не удалось сохранить Паспорт: ${error.message}`, 'error');
+      }
+    }
+  });
+  saveRow.appendChild(saveBtn);
+  passportForm.appendChild(saveRow);
+
+  card.appendChild(passportForm);
+  return card;
 }
 
 /* =========================================================================
-   7. Инициализация и слушатели
+   8. Инициализация слушателей модальных окон
    ========================================================================= */
 
 let modalsInitialized = false;
@@ -1173,9 +1628,7 @@ export function initModals() {
   }
 
   const memoryRefresh = document.getElementById('btn-memory-refresh');
-  if (memoryRefresh) {
-    memoryRefresh.addEventListener('click', loadMemoryFiles);
-  }
+  if (memoryRefresh) memoryRefresh.addEventListener('click', loadMemoryFiles);
 
   const docTabs = document.getElementById('memory-doc-tabs');
   if (docTabs) {
@@ -1199,28 +1652,69 @@ export function initModals() {
   }
 
   const codexGenerate = document.getElementById('btn-codex-generate');
-  if (codexGenerate) {
-    codexGenerate.addEventListener('click', generateCodex);
-  }
+  if (codexGenerate) codexGenerate.addEventListener('click', generateCodex);
 
   const codexExport = document.getElementById('btn-codex-export');
-  if (codexExport) {
-    codexExport.addEventListener('click', exportCodexToFile);
-  }
+  if (codexExport) codexExport.addEventListener('click', exportCodexToFile);
 
-  // Динамическая кнопка «⬆ В репозиторий» в тулбаре кодекса
+  // Дополнительные кнопки в тулбаре кодекса: коммит в репозиторий + восстановление
   const codexToolbar = document.querySelector('#modal-codex .modal-toolbar');
-  if (codexToolbar && !codexState.commitBtn) {
-    codexState.commitBtn = h('button', {
-      type: 'button',
-      class: 'btn btn-secondary btn-mini',
-      text: '⬆ В репозиторий',
-      onclick: commitCodexToRepo
-    });
-    codexToolbar.appendChild(codexState.commitBtn);
+  if (codexToolbar) {
+    codexToolbar.appendChild(
+      h('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-mini',
+        text: '⬆ В репозиторий',
+        onclick: async () => {
+          const text = await ensureCodexText();
+          if (!text) {
+            toast('Сначала соберите кодекс', 'warning');
+            return;
+          }
+          const ctx = await getActiveContext();
+          if (ctx.reason) {
+            toast('Нет доступа к GitHub', 'warning');
+            return;
+          }
+          try {
+            await ctx.client.commitEntries(
+              [{ path: 'PROJECT_CODEX.md', content: text }],
+              'MindForge: обновление мастер-архива PROJECT_CODEX.md'
+            );
+            toast('PROJECT_CODEX.md запушен в репозиторий ✓', 'success');
+          } catch (error) {
+            toast(`Не удалось запушить кодекс: ${error.message}`, 'error');
+          }
+        }
+      })
+    );
+
+    codexToolbar.appendChild(
+      h('button', {
+        type: 'button',
+        class: 'btn btn-secondary btn-mini',
+        text: '📥 Восстановить из файла',
+        onclick: () => {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = '.md,text/markdown';
+          input.addEventListener('change', () => {
+            const file = input.files && input.files[0];
+            if (file) restoreFromCodex(file);
+          });
+          input.click();
+        }
+      })
+    );
   }
 
-  // Реакция на смену экрана: подстраиваем вкладки «Файлы» и «Проекты»
+  // «+ Файлы» в корзину контекста: дополняем кнопку «＋ Файлы» в зоне ввода
+  const attachBtn = document.getElementById('btn-attach-files');
+  if (attachBtn) {
+    attachBtn.addEventListener('click', openRepoFilesPicker, { capture: false });
+  }
+
+  // Реакция на смену экрана
   window.addEventListener('mindforge:view-change', (event) => {
     const view = event.detail && event.detail.view;
     if (view === 'files') {
