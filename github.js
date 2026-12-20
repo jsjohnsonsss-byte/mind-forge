@@ -1,19 +1,24 @@
 /* =========================================================================
-   github.js — модуль работы с GitHub REST API v3
+   github.js — работа с GitHub API v3, Живая карта зависимостей,
+   Менеджер библиотек (libs/), полные логи сборок и Мастер-Архив
    -------------------------------------------------------------------------
-   • Безопасный Base64 для UTF-8/кириллицы (TextEncoder / TextDecoder).
-   • Чтение файлов и веток со статусами 404 И 409 («Git Repository is empty»)
-     без критических исключений.
-   • Двухрежимный коммиттер: первый коммит в пустой репозиторий — через
-     PUT /contents/{path}; коммиты из 2+ файлов — атомарно через Git Trees API.
-   • ЖИВАЯ КАРТА ПРОЕКТА: scanProjectGraph извлекает экспорты/классы/функции/
-     window.* и реальные связи (import from, <script src>, <link href>),
-     validateImportsAndLinks выполняет pre-commit проверку связей и ищет
-     «сирот» после рефакторинга, updateArchitectureGraph обновляет блок
-     карты зависимостей в ARCHITECTURE.md без упоминания удалённых файлов.
-   • Фоновый наблюдатель сборок GitHub Actions: экономичный поллинг
-     каждые 12 секунд с паузой при сворачивании (visibilitychange).
-   • Полный захват улик упавшей сборки и генератор PROJECT_CODEX.md.
+   • Безопасный Base64 (UTF-8/кириллица); статус 409 («Git Repository is
+     empty») обрабатывается наравне с 404; честный checkAccess() для
+     пустых репозиториев.
+   • АВТО-РЕБЕЙЗ: если при коммите устарел SHA ветки (422 «Update is not a
+     fast forward»), commitEntries молча перечитывает свежий HEAD и
+     переотправляет коммит со второй попытки.
+   • Ветки: createBranch / mergeBranch / listBranches; массовое удаление
+     файлов и полный сброс resetProjectToClean(initialFiles, keepLibs)
+     с опцией сохранения папки libs/.
+   • Живая карта: scanProjectGraph извлекает экспорты/классы/функции,
+     словарь верхнеуровневых констант и реальные связи; тяжёлые библиотеки
+     (>150 КБ, *.min.js) помечаются как [библиотека — читать только .api.md].
+   • indexLibraryFile: подключает библиотеку в libs/, генерирует шпаргалку
+     libs/<имя>.api.md и обновляет ARCHITECTURE.md одним коммитом.
+   • fetchFullFailureEvidence: ZIP-лог упавшего job (DEFLATE /
+     DecompressionStream), 20 000 символов консоли вокруг ошибки.
+   • buildProjectCodex: единый самодостаточный PROJECT_CODEX.md.
    ========================================================================= */
 
 import { universalFetch } from './net.js';
@@ -22,13 +27,22 @@ export const GITHUB_API_ROOT = 'https://api.github.com';
 export const MEMORY_FILE_NAMES = Object.freeze(['ARCHITECTURE.md', 'DEVLOG.md', '.ai-rules.md']);
 export const MAX_EVIDENCE_CHARS = 20000;
 export const MAX_CODEX_FILE_BYTES = 400000;
-
-/** Интервал проверки сборки GitHub Actions (12 секунд). */
 export const BUILD_WATCH_INTERVAL_MS = 12000;
 
-/** Маркеры блока живой карты зависимостей в ARCHITECTURE.md. */
+/** Папка сторонних библиотек и суффикс API-шпаргалки. */
+export const LIBRARY_DIR = 'libs';
+export const LIBRARY_API_SUFFIX = '.api.md';
+
+/** Порог «тяжёлой» библиотеки: 150 КБ. */
+export const HEAVY_LIBRARY_BYTES = 153600;
+
+/** Пометка тяжёлой библиотеки в карте. */
+export const LIBRARY_NOTE = '[библиотека — читать только .api.md]';
+
 export const GRAPH_BLOCK_START = '<!-- MF-GRAPH:START -->';
 export const GRAPH_BLOCK_END = '<!-- MF-GRAPH:END -->';
+export const TREE_BLOCK_START = '<!-- MF-TREE:START -->';
+export const TREE_BLOCK_END = '<!-- MF-TREE:END -->';
 
 /** Ошибка GitHub-модуля с HTTP-статусом и телом ответа. */
 export class GitHubError extends Error {
@@ -64,7 +78,7 @@ export function base64DecodeUtf8(base64) {
 }
 
 /* =========================================================================
-   2. Фильтрация файлов: только код и разметка
+   2. Фильтрация файлов: код, разметка, библиотеки
    ========================================================================= */
 
 const TEXT_EXTENSIONS = new Set([
@@ -102,6 +116,18 @@ export function isIgnoredPath(path) {
   return String(path || '')
     .split('/')
     .some((segment) => IGNORED_SEGMENTS.has(segment));
+}
+
+/** Файл лежит в папке сторонних библиотек. */
+export function isLibraryPath(path) {
+  return String(path || '').startsWith(`${LIBRARY_DIR}/`);
+}
+
+/** Тяжёлая библиотека: >150 КБ или минифицированный файл. */
+export function isHeavyLibraryFile(path, content = '') {
+  const p = String(path || '');
+  if (/\.min\.js$/i.test(p)) return true;
+  return String(content ?? '').length > HEAVY_LIBRARY_BYTES;
 }
 
 export function filterCodePaths(paths) {
@@ -145,44 +171,36 @@ export function buildTreeText(paths) {
   return lines.join('\n');
 }
 
-export const TREE_BLOCK_START = '<!-- MF-TREE:START -->';
-export const TREE_BLOCK_END = '<!-- MF-TREE:END -->';
+function replaceMarkerBlock(source, startMarker, endMarker, block, heading) {
+  const startIndex = source.indexOf(startMarker);
+  if (startIndex !== -1) {
+    const endIndex = source.indexOf(endMarker, startIndex);
+    if (endIndex !== -1) {
+      return source.slice(0, startIndex) + block + source.slice(endIndex + endMarker.length);
+    }
+    return source.slice(0, startIndex) + block;
+  }
+  return null;
+}
 
 /**
- * Умное обновление блока дерева файлов в ARCHITECTURE.md.
- * Заменяет только служебный блок между маркерами (или раздел «Дерево файлов»),
- * не затирая текстовые описания модулей.
+ * Обновление блока дерева файлов в ARCHITECTURE.md: заменяется только
+ * служебный блок между маркерами — описания модулей не затираются.
  */
 export function updateArchitectureTree(content, paths) {
   const source = String(content ?? '');
   const codePaths = filterCodePaths(paths);
   const treeText = buildTreeText(codePaths);
-  const fence = '```';
   const block = [
     TREE_BLOCK_START,
-    `${fence}text`,
+    '```text',
     treeText || '(файлы проекта ещё не созданы)',
-    fence,
+    '```',
     TREE_BLOCK_END
   ].join('\n');
 
-  const startIndex = source.indexOf(TREE_BLOCK_START);
-  if (startIndex !== -1) {
-    const endIndex = source.indexOf(TREE_BLOCK_END, startIndex);
-    if (endIndex !== -1) {
-      return source.slice(0, startIndex) + block + source.slice(endIndex + TREE_BLOCK_END.length);
-    }
-    return source.slice(0, startIndex) + block;
-  }
-
-  const sectionRe = /^##\s*[^\n]*(дерево|структура файлов|файлы проекта)[^\n]*$/im;
-  const sectionMatch = sectionRe.exec(source);
-  if (sectionMatch) {
-    const headerEnd = sectionMatch.index + sectionMatch[0].length;
-    const nextSection = source.indexOf('\n## ', headerEnd);
-    const tail = nextSection === -1 ? '' : source.slice(nextSection + 1);
-    return `${source.slice(0, sectionMatch.index)}## 🌳 Дерево файлов\n\n${block}\n\n${tail}`;
-  }
+  const replaced = replaceMarkerBlock(source, TREE_BLOCK_START, TREE_BLOCK_END, block);
+  if (replaced !== null) return replaced;
 
   const trimmed = source.replace(/\s+$/, '');
   return `${trimmed}${trimmed ? '\n\n' : ''}## 🌳 Дерево файлов\n\n${block}\n`;
@@ -203,7 +221,7 @@ export function defaultArchitectureTemplate(projectName = '') {
   ].join('\n');
 }
 
-/** Чистые файлы для полного сброса проекта. */
+/** Чистые файлы памяти для сброса проекта. */
 export const CLEAN_PROJECT_FILES = Object.freeze({
   'ARCHITECTURE.md': [
     '# 🏗 ARCHITECTURE.md — новый проект',
@@ -240,24 +258,22 @@ export const CLEAN_PROJECT_FILES = Object.freeze({
 export function cleanLogText(text) {
   if (!text) return '';
   let out = String(text);
-
-  out = out.replace(/\u001b$$[0-9;?]*[ -/]*[@-~]/g, '');
-  out = out.replace(/\u001b$$[^\u0007]*\u0007/g, '');
+  out = out.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  out = out.replace(/\u001b\][^\u0007]*\u0007/g, '');
   out = out.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
   out = out.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-
   return out;
 }
 
 /**
- * Последние maxChars символов реального вывода консоли ВОКРУГ ошибки.
+ * Последние maxChars символов вывода консоли ВОКРУГ ошибки: если маркер
+ * ошибки оказался за пределами «хвоста», окно сдвигается к нему.
  */
 export function extractErrorWindow(text, maxChars = MAX_EVIDENCE_CHARS) {
   const cleaned = cleanLogText(text);
   if (cleaned.length <= maxChars) return cleaned;
 
   const tailStart = cleaned.length - maxChars;
-
   const markers = ['##[error]', 'Error:', 'ERROR', 'FAILED', 'Exception', 'fatal:'];
   let markerIndex = -1;
   for (const marker of markers) {
@@ -300,10 +316,7 @@ function findEndOfCentralDirectory(bytes) {
   return -1;
 }
 
-/**
- * Распаковка ZIP-архива (например, логи упавшего run из GitHub Actions).
- * Возвращает массив { name, text, size }.
- */
+/** Распаковка ZIP-архива. Возвращает [{ name, text, size }]. */
 export async function unpackZipEntries(arrayBuffer) {
   const bytes = new Uint8Array(arrayBuffer);
   const view = new DataView(arrayBuffer);
@@ -359,8 +372,11 @@ export async function unpackZipEntries(arrayBuffer) {
       continue;
     }
 
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(data);
-    results.push({ name: entry.name, text, size: data.length });
+    results.push({
+      name: entry.name,
+      text: new TextDecoder('utf-8', { fatal: false }).decode(data),
+      size: data.length
+    });
   }
 
   return results;
@@ -448,174 +464,23 @@ export function formatFailureEvidence(evidence) {
 }
 
 /* =========================================================================
-   7. Композитор «Книги проекта» — PROJECT_CODEX.md
-   ========================================================================= */
-
-const LANG_BY_EXT = {
-  js: 'javascript', mjs: 'javascript', cjs: 'javascript',
-  ts: 'typescript', tsx: 'typescript', jsx: 'javascript', vue: 'xml',
-  json: 'json', jsonc: 'json',
-  html: 'xml', htm: 'xml', xml: 'xml', svg: 'xml',
-  css: 'css', md: 'markdown', markdown: 'markdown',
-  yml: 'yaml', yaml: 'yaml', txt: 'text',
-  py: 'python', sh: 'bash', bash: 'bash', sql: 'sql'
-};
-
-function langForPath(path) {
-  const match = String(path || '').match(/\.([A-Za-z0-9]+)$/);
-  const ext = match ? match[1].toLowerCase() : '';
-  return LANG_BY_EXT[ext] || '';
-}
-
-function pickFence(content) {
-  const runs = String(content ?? '').match(/`{3,}/g) || [];
-  let maxRun = 0;
-  for (const run of runs) {
-    maxRun = Math.max(maxRun, run.length);
-  }
-  return '`'.repeat(Math.max(3, maxRun + 1));
-}
-
-function mdCell(value) {
-  return String(value ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
-}
-
-/**
- * Чистый композитор PROJECT_CODEX.md: Паспорт проекта, полная карта файлов,
- * решения из DEVLOG.md, правила, весь исходный код и инструкция воссоздания.
- */
-export function composeProjectCodex({
-  project = null,
-  paths = [],
-  files = {},
-  memory = {},
-  skipped = [],
-  generatedAt = new Date().toISOString()
-} = {}) {
-  const passport = (project && project.passport) || {};
-  const projectName = (project && project.name) || 'Безымянный проект';
-  const repoLine = project ? `${project.owner || '?'}/${project.repo || '?'}` : '—';
-  const branchLine = (project && project.branch) || 'main';
-  const codePaths = filterCodePaths(paths);
-  const tree = buildTreeText(codePaths);
-
-  const sections = [];
-
-  sections.push(`# 📚 PROJECT_CODEX.md — Мастер-архив проекта «${projectName}»`);
-  sections.push('');
-  sections.push(`> **Сформирован:** ${generatedAt}`);
-  sections.push('> **Назначение:** полностью самодостаточная книга проекта — паспорт, карта файлов, решения, правила и весь исходный код. По ней проект можно воссоздать с нуля после переустановки MindForge или потери репозитория.');
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 1. 🧾 Паспорт проекта');
-  sections.push('');
-  sections.push('| Параметр | Значение |');
-  sections.push('| --- | --- |');
-  sections.push(`| Название | ${mdCell(projectName)} |`);
-  sections.push(`| Репозиторий | ${mdCell(repoLine)} |`);
-  sections.push(`| Ветка | ${mdCell(branchLine)} |`);
-  sections.push(`| Платформа | ${mdCell(passport.platform)} |`);
-  sections.push(`| Стек | ${mdCell(passport.stack)} |`);
-  sections.push(`| Ограничения | ${mdCell(passport.constraints)} |`);
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 2. 🗺 Карта файлов проекта');
-  sections.push('');
-  sections.push('```text');
-  sections.push(tree || '(файлы проекта ещё не созданы)');
-  sections.push('```');
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 3. 📓 Принятые решения — DEVLOG.md');
-  sections.push('');
-  sections.push(String(memory['DEVLOG.md'] || '_DEVLOG.md ещё не создан._'));
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 4. 📏 Правила для ИИ — .ai-rules.md');
-  sections.push('');
-  sections.push(String(memory['.ai-rules.md'] || '_.ai-rules.md ещё не создан._'));
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 5. 🏗 Архитектура — ARCHITECTURE.md');
-  sections.push('');
-  sections.push(String(memory['ARCHITECTURE.md'] || '_ARCHITECTURE.md ещё не создан._'));
-  sections.push('');
-  sections.push('---');
-  sections.push('');
-  sections.push('## 6. 💻 Полный исходный код модулей');
-  sections.push('');
-
-  const sortedPaths = Object.keys(files).sort((a, b) => a.localeCompare(b, 'en'));
-  if (!sortedPaths.length) {
-    sections.push('_Исходные файлы не найдены._');
-  }
-  for (const path of sortedPaths) {
-    const content = String(files[path] ?? '');
-    const fence = pickFence(content);
-    sections.push(`### 📄 \`${String(path).replace(/`/g, '\\`')}\``);
-    sections.push('');
-    sections.push(`${fence}${langForPath(path)}`);
-    sections.push(content);
-    sections.push(fence);
-    sections.push('');
-  }
-
-  if (skipped.length) {
-    sections.push('> ⚠️ Пропущены файлы: ' + skipped.map((s) => `${s.path} (${s.reason})`).join(', '));
-  }
-
-  sections.push('---');
-  sections.push('');
-  sections.push('## 7. 🔄 Инструкция по воссозданию проекта с нуля');
-  sections.push('');
-  sections.push('Эта книга полностью самодостаточна. Чтобы воссоздать проект после переустановки MindForge или на новом устройстве:');
-  sections.push('');
-  sections.push('1. Установите MindForge и откройте раздел «Проекты» → создайте новый проект с именем из раздела 1.');
-  sections.push('2. Заполните Паспорт проекта (платформа, стек, ограничения) точно по разделу 1.');
-  sections.push('3. В разделе «Умы и Ключи» подключите профиль ключа с GitHub-токеном, имеющим право записи в репозиторий.');
-  sections.push('4. Создайте репозиторий `owner/repo` (или используйте существующий) и укажите его в профиле проекта.');
-  sections.push('5. Воссоздайте каждый файл из раздела 6 в точности как приведено — используйте экран «Файлы» или коммит через Техника.');
-  sections.push('6. Верните память проекта: содержимое ARCHITECTURE.md, DEVLOG.md и .ai-rules.md из разделов 3–5.');
-  sections.push('7. Проверьте сборку: для Android APK откройте вкладку Actions — workflow соберёт приложение автоматически.');
-  sections.push('');
-  sections.push('> После воссоздания проверьте дерево файлов по разделу 2 — оно должно совпадать с текущим состоянием проекта.');
-  sections.push('');
-
-  return sections.join('\n');
-}
-
-/* =========================================================================
-   8. Живая карта проекта: сканер кода и связи
-   -------------------------------------------------------------------------
-   scanProjectGraph(filesMap) пробегает по всем актуальным .html и .js файлам
-   репозитория (строго исключая удалённые — их просто нет в filesMap),
-   извлекает реальные экспорты/классы/функции/window.* и реальные связи.
+   7. Живая карта проекта: сканер кода и связи
    ========================================================================= */
 
 /** Разрешение спецификатора модуля относительно файла-импортёра. */
 export function resolveModuleSpecifier(fromPath, specifier) {
   const spec = String(specifier || '').trim();
   if (!spec) return null;
-
-  // Внешние и служебные ресурсы — не наши зависимости
   if (/^[a-z][a-z0-9+.-]*:/i.test(spec)) return null; // http:, data:, blob:
   if (spec.startsWith('//')) return null;
 
   const clean = spec.split('?')[0].split('#')[0];
   if (!clean) return null;
 
-  // Абсолютный путь от корня репозитория
   if (clean.startsWith('/')) {
     return clean.replace(/^\/+/, '') || null;
   }
-
-  // Bare-спецификатор (npm-пакет) — вне области vanilla-проекта
-  if (!clean.startsWith('.')) return null;
+  if (!clean.startsWith('.')) return null; // bare-пакет вне vanilla-проекта
 
   const dir = fromPath && fromPath.includes('/')
     ? fromPath.split('/').slice(0, -1)
@@ -630,14 +495,13 @@ export function resolveModuleSpecifier(fromPath, specifier) {
       segments.push(part);
     }
   }
-
   return segments.join('/') || null;
 }
 
 function extractMatches(content, regex, limit = 40) {
   const results = [];
-  let match;
   const re = new RegExp(regex.source, regex.flags);
+  let match;
   while ((match = re.exec(content))) {
     const value = (match[1] || '').trim();
     if (value && !results.includes(value)) {
@@ -650,16 +514,21 @@ function extractMatches(content, regex, limit = 40) {
 
 /**
  * Локальный сканер кода: строит живую карту проекта.
- * filesMap: { path: content } — только актуальные файлы (удалённые отсутствуют).
- * Возвращает { files, edges, generatedAt }.
+ * filesMap: { path: content } — только актуальные файлы.
+ * options.heavyPaths — пути, известные как тяжёлые (не читаем содержимое).
+ * Тяжёлые библиотеки попадают в libraries с пометкой
+ * «[библиотека — читать только .api.md]» и не сканируются детально.
  */
-export function scanProjectGraph(filesMap) {
+export function scanProjectGraph(filesMap, options = {}) {
   const map = filesMap && typeof filesMap === 'object' ? filesMap : {};
+  const heavyPaths = new Set(options.heavyPaths || []);
+
   const paths = Object.keys(map).filter(
     (path) => /\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)
   );
 
   const files = [];
+  const libraries = [];
   const edges = [];
   const edgeKeys = new Set();
 
@@ -674,26 +543,36 @@ export function scanProjectGraph(filesMap) {
   for (const path of paths) {
     const content = String(map[path] ?? '');
 
+    if (heavyPaths.has(path) || isHeavyLibraryFile(path, content)) {
+      libraries.push({
+        path,
+        bytes: content.length,
+        apiDocPath: toApiDocPath(path),
+        note: LIBRARY_NOTE
+      });
+      continue;
+    }
+
     const info = {
       path,
       lines: content.split('\n').length,
       exports: [],
       classes: [],
       functions: [],
+      constants: [],
       windowGlobals: [],
       imports: [],
       scriptSrcs: [],
       linkHrefs: []
     };
 
-    // Экспорты: export function/class/const, export { ... }, export default
+    // Экспорты
     for (const name of extractMatches(content, /export\s+(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/g)) {
       if (!info.exports.includes(name)) info.exports.push(name);
     }
     for (const name of extractMatches(content, /export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
       if (!info.exports.includes(name)) info.exports.push(name);
     }
-
     const listRe = /export\s*\{([^}]*)\}/g;
     let listMatch;
     while ((listMatch = listRe.exec(content))) {
@@ -705,36 +584,39 @@ export function scanProjectGraph(filesMap) {
       }
     }
 
-    // Классы и функции (включая нестатические объявления)
+    // Классы и функции
     info.classes = extractMatches(content, /(?:^|[^\w$.])class\s+([A-Za-z_$][\w$]*)/g);
     info.functions = extractMatches(
       content,
       /(?:^|[^\w$.])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g
     );
 
-    // window.* — глобальные точки входа (ванильные скрипты без модулей)
+    // Словарь верхнеуровневых констант и настроек (const CONFIG = ...)
+    const constRe = /^[ \t]{0,2}(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{1,80})/gm;
+    let constMatch;
+    while ((constMatch = constRe.exec(content)) && info.constants.length < 30) {
+      const name = constMatch[1];
+      let value = constMatch[2].trim().replace(/\s*\/\/.*$/, '');
+      if (value.length > 60) value = `${value.slice(0, 57)}…`;
+      if (!info.constants.some((item) => item.name === name)) {
+        info.constants.push({ name, value });
+      }
+    }
+
+    // window.* — глобальные точки входа
     info.windowGlobals = extractMatches(content, /window\.([A-Za-z_$][\w$]*)\s*=/g, 20);
 
-    // Импорты: статические и динамические
+    // Связи
     info.imports = [
       ...extractMatches(content, /import\s+(?:[\w*{},\s$]+?\s+from\s+)?["']([^"']+)["']/g),
-      ...extractMatches(content, /\bimport\s*$\s*["']([^"']+)["']\s*$/g)
+      ...extractMatches(content, /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g)
     ];
     info.imports = [...new Set(info.imports)];
-
-    // Связи HTML: <script src> и <link href>
-    info.scriptSrcs = extractMatches(
-      content,
-      /<script[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi
-    );
-    info.linkHrefs = extractMatches(
-      content,
-      /<link[^>]*\bhref\s*=\s*["']([^"']+)["']/gi
-    );
+    info.scriptSrcs = extractMatches(content, /<script[^>]*\bsrc\s*=\s*["']([^"']+)["']/gi);
+    info.linkHrefs = extractMatches(content, /<link[^>]*\bhref\s*=\s*["']([^"']+)["']/gi);
 
     files.push(info);
 
-    // Рёбра графа
     for (const spec of info.imports) {
       const target = resolveModuleSpecifier(path, spec);
       if (target) addEdge(path, target, 'import');
@@ -751,16 +633,21 @@ export function scanProjectGraph(filesMap) {
 
   files.sort((a, b) => String(a.path).localeCompare(String(b.path), 'en'));
 
-  return {
-    files,
-    edges,
-    generatedAt: new Date().toISOString()
-  };
+  return { files, libraries, edges, generatedAt: new Date().toISOString() };
+}
+
+/** Путь API-шпаргалки для файла библиотеки: libs/foo.js → libs/foo.api.md */
+export function toApiDocPath(path) {
+  const p = String(path || '');
+  const dot = p.lastIndexOf('.');
+  const base = dot > p.lastIndexOf('/') ? p.slice(0, dot) : p;
+  return `${base}${LIBRARY_API_SUFFIX}`;
 }
 
 /** Текстовое представление карты зависимостей для ARCHITECTURE.md. */
 export function formatGraphSection(graph) {
   const files = (graph && graph.files) || [];
+  const libraries = (graph && graph.libraries) || [];
   const edges = (graph && graph.edges) || [];
 
   const bySource = new Map();
@@ -769,168 +656,286 @@ export function formatGraphSection(graph) {
     bySource.get(edge.from).push(edge);
   }
 
-  const lines = [];
-  lines.push('```text');
+  const lines = ['```text'];
   for (const file of files) {
     lines.push(`📄 ${file.path} (${file.lines} стр.)`);
     if (file.exports.length) {
       const shown = file.exports.slice(0, 12).join(', ');
       lines.push(`   экспорт: ${shown}${file.exports.length > 12 ? ' …' : ''}`);
     }
-    if (file.classes.length) {
-      lines.push(`   классы: ${file.classes.join(', ')}`);
+    if (file.classes.length) lines.push(`   классы: ${file.classes.join(', ')}`);
+    if (file.constants.length) {
+      lines.push(`   константы: ${file.constants.slice(0, 10).map((c) => c.name).join(', ')}`);
     }
-    if (file.windowGlobals.length) {
-      lines.push(`   window: ${file.windowGlobals.join(', ')}`);
-    }
+    if (file.windowGlobals.length) lines.push(`   window: ${file.windowGlobals.join(', ')}`);
     const outs = bySource.get(file.path) || [];
     if (outs.length) {
       lines.push(`   связи → ${outs.map((edge) => `${edge.to} [${edge.kind}]`).join(', ')}`);
     }
     lines.push('');
   }
-  if (!files.length) {
+
+  if (libraries.length) {
+    lines.push('📚 Библиотеки (не сканируются детально):');
+    for (const lib of libraries) {
+      lines.push(`   ${lib.path} ${LIBRARY_NOTE} → шпаргалка: ${lib.apiDocPath}`);
+    }
+    lines.push('');
+  }
+
+  if (!files.length && !libraries.length) {
     lines.push('(файлы кода не найдены)');
   }
+
   lines.push('```');
-  lines.push(`_Сгенерировано автоматически: ${new Date().toISOString().slice(0, 16).replace('T', ' ')} — только актуальные файлы._`);
+  lines.push(
+    `_Сгенерировано автоматически: ${new Date().toISOString().slice(0, 16).replace('T', ' ')} — только актуальные файлы._`
+  );
   return lines.join('\n');
 }
 
-/**
- * Обновление блока живой карты зависимостей в ARCHITECTURE.md.
- * Заменяется только служебный блок между маркерами MF-GRAPH —
- * текстовые описания модулей не затрагиваются.
- */
+/** Обновление блока живой карты в ARCHITECTURE.md (без удаления описаний). */
 export function updateArchitectureGraph(content, graph) {
   const source = String(content ?? '');
   const block = [GRAPH_BLOCK_START, formatGraphSection(graph), GRAPH_BLOCK_END].join('\n');
 
-  const startIndex = source.indexOf(GRAPH_BLOCK_START);
-  if (startIndex !== -1) {
-    const endIndex = source.indexOf(GRAPH_BLOCK_END, startIndex);
-    if (endIndex !== -1) {
-      return source.slice(0, startIndex) + block + source.slice(endIndex + GRAPH_BLOCK_END.length);
-    }
-    return source.slice(0, startIndex) + block;
-  }
+  const replaced = replaceMarkerBlock(source, GRAPH_BLOCK_START, GRAPH_BLOCK_END, block);
+  if (replaced !== null) return replaced;
 
   const treeStart = source.indexOf(TREE_BLOCK_START);
   if (treeStart !== -1) {
-    const heading = '## 🕸 Карта зависимостей\n\n';
-    return `${source.slice(0, treeStart)}${heading}${block}\n\n${source.slice(treeStart)}`;
+    return `${source.slice(0, treeStart)}## 🕸 Карта зависимостей\n\n${block}\n\n${source.slice(treeStart)}`;
   }
 
   const trimmed = source.replace(/\s+$/, '');
   return `${trimmed}${trimmed ? '\n\n' : ''}## 🕸 Карта зависимостей\n\n${block}\n`;
 }
 
+/* =========================================================================
+   8. Менеджер библиотек: генератор API-шпаргалки
+   ========================================================================= */
+
 /**
- * Pre-commit Проверка связей: перед пушем в GitHub убеждается, что все
- * импорты и <script src="..."> ведут на реально существующие файлы
- * (в репозитории после коммита), и предупреждает о «сиротах» — старых
- * файлах, на которые после рефакторинга никто не ссылается.
- *
- * upcomingFiles: [{ path, content }] или { path: content }; content === null
- * означает удаление файла.
- * repoPaths: текущие пути репозитория (до коммита).
- * options.repoFilesMap: { path: content } текущих .html/.js — для полного
- * анализа сирот (если не передана, сироты не вычисляются).
+ * Генерация компактной шпаргалки libs/<имя>.api.md: публичные классы,
+ * методы, функции и константы библиотеки. Работает даже с минифицированным
+ * кодом (насколько позволяет регулярный анализ).
  */
-export function validateImportsAndLinks(upcomingFiles, repoPaths = [], options = {}) {
-  const entries = [];
-  const pushEntry = (path, content) => {
-    if (path) entries.push({ path: String(path), content });
-  };
-
-  if (Array.isArray(upcomingFiles)) {
-    for (const file of upcomingFiles) {
-      if (file && file.path) pushEntry(file.path, file.content);
-    }
-  } else if (upcomingFiles && typeof upcomingFiles === 'object') {
-    for (const [path, content] of Object.entries(upcomingFiles)) {
-      pushEntry(path, content);
-    }
-  }
-
-  const deletions = new Set(
-    entries.filter((entry) => entry.content === null).map((entry) => entry.path)
-  );
-  const written = entries.filter(
-    (entry) => entry.content !== null && typeof entry.content === 'string'
+export function buildLibraryApiDoc(path, content) {
+  const source = String(content ?? '');
+  const classes = extractMatches(source, /class\s+([A-Za-z_$][\w$]*)/g, 30);
+  const functions = extractMatches(
+    source,
+    /(?:^|[^\w$.])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)/g,
+    30
   );
 
-  // Множество путей, существующих ПОСЛЕ коммита
-  const afterCommit = new Set();
-  for (const path of repoPaths || []) {
-    if (!deletions.has(path)) afterCommit.add(path);
-  }
-  for (const entry of written) afterCommit.add(entry.path);
+  // Методы: объявления с отступом внутри классов + стрелочные в объектах
+  const methods = extractMatches(
+    source,
+    /^\s{2,}([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{/gm,
+    40
+  );
 
-  // Карта содержимого для сканирования: новые файлы + текущие .html/.js
-  const scanMap = {};
-  for (const entry of written) scanMap[entry.path] = entry.content;
-
-  const repoFilesMap =
-    options.repoFilesMap && typeof options.repoFilesMap === 'object'
-      ? options.repoFilesMap
-      : null;
-  if (repoFilesMap) {
-    for (const [path, content] of Object.entries(repoFilesMap)) {
-      if (!deletions.has(path) && !(path in scanMap) && typeof content === 'string') {
-        scanMap[path] = content;
-      }
+  // Публичные константы и настройки
+  const constants = [];
+  const constRe = /^[ \t]*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*([^;\n]{1,80})/gm;
+  let constMatch;
+  while ((constMatch = constRe.exec(source)) && constants.length < 30) {
+    const name = constMatch[1];
+    let value = constMatch[2].trim().replace(/\s*\/\/.*$/, '');
+    if (value.length > 60) value = `${value.slice(0, 57)}…`;
+    if (!constants.some((item) => item.name === name)) {
+      constants.push({ name, value });
     }
   }
 
-  const graph = scanProjectGraph(scanMap);
+  const windowGlobals = extractMatches(source, /window\.([A-Za-z_$][\w$]*)\s*=/g, 20);
+  const exportsList = extractMatches(source, /export\s+(?:default\s+)?(?:const|function|class)\s+([A-Za-z_$][\w$]*)/g, 30);
 
-  // 1. Оборванные связи: цель импорта/script/link не существует после коммита
-  const broken = [];
-  for (const edge of graph.edges) {
-    if (!afterCommit.has(edge.to)) {
-      broken.push({ file: edge.from, target: edge.to, kind: edge.kind });
-    }
+  const lines = [];
+  lines.push(`# 📖 ${toApiDocPath(path)} — API-шпаргалка`);
+  lines.push('');
+  lines.push('> Сгенерировано MindForge автоматически при подключении библиотеки.');
+  lines.push('> Полный код библиотеки тяжёлый — читайте только эту шпаргалку.');
+  lines.push('');
+
+  if (classes.length) {
+    lines.push('## Публичные классы');
+    for (const cls of classes) lines.push(`- \`${cls}\``);
+    lines.push('');
   }
 
-  // 2. Сироты: существующие .js, на которые никто не ссылается.
-  //    Вычисляются только при наличии полной карты репозитория.
-  const referenced = new Set(graph.edges.map((edge) => edge.to));
-  const entryScriptNames = new Set(['sw.js', 'service-worker.js', 'serviceWorker.js']);
-  const orphans = [];
+  if (methods.length) {
+    lines.push('## Методы');
+    for (const method of methods.slice(0, 30)) lines.push(`- \`${method}(...)\``);
+    lines.push('');
+  }
 
-  if (repoFilesMap) {
-    for (const path of afterCommit) {
-      if (!/\.m?js$/i.test(path)) continue;
-      if (entryScriptNames.has(path.split('/').pop())) continue;
-      if (referenced.has(path)) continue;
-      if (written.some((entry) => entry.path === path)) continue;
-      orphans.push(path);
+  if (functions.length) {
+    lines.push('## Функции');
+    for (const fn of functions.slice(0, 30)) lines.push(`- \`${fn}(...)\``);
+    lines.push('');
+  }
+
+  if (constants.length) {
+    lines.push('## Константы и настройки');
+    for (const item of constants.slice(0, 25)) {
+      lines.push(`- \`${item.name}\` = \`${item.value}\``);
     }
+    lines.push('');
+  }
+
+  if (windowGlobals.length) {
+    lines.push('## Глобальные точки входа (window.*)');
+    for (const name of windowGlobals) lines.push(`- \`window.${name}\``);
+    lines.push('');
+  }
+
+  if (exportsList.length) {
+    lines.push('## Экспорты');
+    for (const name of exportsList) lines.push(`- \`${name}\``);
+    lines.push('');
+  }
+
+  if (!classes.length && !functions.length && !methods.length && !constants.length) {
+    lines.push('_Публичный API не распознан (возможно, минифицированный код)._');
   }
 
   return {
-    ok: broken.length === 0,
-    broken,
-    orphans,
-    checkedCount: graph.files.length,
-    orphanDetection: Boolean(repoFilesMap)
+    apiDocPath: toApiDocPath(path),
+    apiDocContent: lines.join('\n'),
+    heavy: isHeavyLibraryFile(path, source)
   };
 }
 
 /* =========================================================================
-   9. Фоновый наблюдатель сборок GitHub Actions
-   -------------------------------------------------------------------------
-   Экономичный поллинг каждые 12 секунд; ставится на паузу при сворачивании
-   приложения (visibilitychange) и проверяет сразу при возврате.
+   9. Композитор «Книги проекта» — PROJECT_CODEX.md
    ========================================================================= */
 
+const LANG_BY_EXT = {
+  js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  ts: 'typescript', tsx: 'typescript', jsx: 'javascript',
+  json: 'json', html: 'xml', xml: 'xml', svg: 'xml',
+  css: 'css', md: 'markdown', yml: 'yaml', yaml: 'yaml',
+  py: 'python', sh: 'bash', bash: 'bash', sql: 'sql'
+};
+
+function langForPath(path) {
+  const match = String(path || '').match(/\.([A-Za-z0-9]+)$/);
+  return (match && LANG_BY_EXT[match[1].toLowerCase()]) || '';
+}
+
+function pickFence(content) {
+  const runs = String(content ?? '').match(/`{3,}/g) || [];
+  let maxRun = 0;
+  for (const run of runs) maxRun = Math.max(maxRun, run.length);
+  return '`'.repeat(Math.max(3, maxRun + 1));
+}
+
+function mdCell(value) {
+  return String(value ?? '—').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+/**
+ * Единый самодостаточный PROJECT_CODEX.md: Паспорт, карта файлов,
+ * решения из DEVLOG.md, правила и полный исходный код с инструкцией
+ * по восстановлению проекта.
+ */
+export function composeProjectCodex({
+  project = null,
+  paths = [],
+  files = {},
+  memory = {},
+  skipped = [],
+  generatedAt = new Date().toISOString()
+} = {}) {
+  const passport = (project && project.passport) || {};
+  const projectName = (project && project.name) || 'Безымянный проект';
+  const repoLine = project ? `${project.owner || '?'}/${project.repo || '?'}` : '—';
+  const tree = buildTreeText(filterCodePaths(paths));
+
+  const s = [];
+  s.push(`# 📚 PROJECT_CODEX.md — Мастер-архив проекта «${projectName}»`);
+  s.push('');
+  s.push(`> **Сформирован:** ${generatedAt}`);
+  s.push('> **Назначение:** полностью самодостаточная книга проекта — по ней проект можно воссоздать с нуля после переустановки MindForge или потери репозитория.');
+  s.push('');
+  s.push('## 1. 🧾 Паспорт проекта');
+  s.push('');
+  s.push('| Параметр | Значение |');
+  s.push('| --- | --- |');
+  s.push(`| Название | ${mdCell(projectName)} |`);
+  s.push(`| Репозиторий | ${mdCell(repoLine)} |`);
+  s.push(`| Ветка | ${mdCell((project && project.branch) || 'main')} |`);
+  s.push(`| Платформа | ${mdCell(passport.platform)} |`);
+  s.push(`| Стек | ${mdCell(passport.stack)} |`);
+  s.push(`| Ограничения | ${mdCell(passport.constraints)} |`);
+  s.push('');
+  s.push('## 2. 🗺 Карта файлов проекта');
+  s.push('');
+  s.push('```text');
+  s.push(tree || '(файлы проекта ещё не созданы)');
+  s.push('```');
+  s.push('');
+  s.push('## 3. 📓 Принятые решения — DEVLOG.md');
+  s.push('');
+  s.push(String(memory['DEVLOG.md'] || '_DEVLOG.md ещё не создан._'));
+  s.push('');
+  s.push('## 4. 📏 Правила для ИИ — .ai-rules.md');
+  s.push('');
+  s.push(String(memory['.ai-rules.md'] || '_.ai-rules.md ещё не создан._'));
+  s.push('');
+  s.push('## 5. 🏗 Архитектура — ARCHITECTURE.md');
+  s.push('');
+  s.push(String(memory['ARCHITECTURE.md'] || '_ARCHITECTURE.md ещё не создан._'));
+  s.push('');
+  s.push('## 6. 💻 Полный исходный код модулей');
+  s.push('');
+
+  const sortedPaths = Object.keys(files).sort((a, b) => a.localeCompare(b, 'en'));
+  if (!sortedPaths.length) s.push('_Исходные файлы не найдены._');
+  for (const path of sortedPaths) {
+    const content = String(files[path] ?? '');
+    const fence = pickFence(content);
+    s.push(`### 📄 \`${String(path).replace(/`/g, '\\`')}\``);
+    s.push('');
+    s.push(`${fence}${langForPath(path)}`);
+    s.push(content);
+    s.push(fence);
+    s.push('');
+  }
+
+  if (skipped.length) {
+    s.push('> ⚠️ Пропущены файлы: ' + skipped.map((item) => `${item.path} (${item.reason})`).join(', '));
+  }
+
+  s.push('');
+  s.push('## 7. 🔄 Инструкция по восстановлению проекта с нуля');
+  s.push('');
+  s.push('1. Установите MindForge и создайте проект с именем и Паспортом из раздела 1.');
+  s.push('2. Подключите профиль ключа с GitHub-токеном (права repo и workflow).');
+  s.push('3. Укажите репозиторий owner/repo и ветку из раздела 1.');
+  s.push('4. Восстановите файлы памяти из разделов 3–5 (ARCHITECTURE.md, DEVLOG.md, .ai-rules.md).');
+  s.push('5. Разверните все файлы из раздела 6 — через экран «Файлы» или функцию «Восстановить из PROJECT_CODEX.md».');
+  s.push('6. Проверьте сборку: Android APK собирается автоматически через GitHub Actions.');
+  s.push('');
+
+  return s.join('\n');
+}
+
+/* =========================================================================
+   10. Наблюдатель сборок GitHub Actions
+   ========================================================================= */
+
+/**
+ * Экономичный наблюдатель: проверка каждые 12 секунд, пауза при
+ * сворачивании (visibilitychange), мгновенная проверка при возврате.
+ */
 export function createBuildWatcher(client, options = {}) {
   const intervalMs =
     Number.isFinite(Number(options.intervalMs)) && Number(options.intervalMs) > 0
       ? Number(options.intervalMs)
       : BUILD_WATCH_INTERVAL_MS;
-
   const branch = options.branch || (client && client.branch) || 'main';
 
   let timer = null;
@@ -946,41 +951,27 @@ export function createBuildWatcher(client, options = {}) {
     }
   };
 
-  async function fetchLatestRun() {
-    const runs = await client.listWorkflowRuns({ perPage: 1, branch });
-    return (runs && runs[0]) || null;
-  }
-
-  function emit(run) {
-    if (run.status === 'completed') {
-      if (run.conclusion === 'success') {
-        safeCall(options.onSuccess, run);
-      } else if (run.conclusion === 'failure' || run.conclusion === 'cancelled') {
-        safeCall(options.onFailure, run);
-      } else {
-        safeCall(options.onProgress, run);
-      }
-    } else {
-      safeCall(options.onProgress, run);
-    }
-  }
-
-  /** Одноразовая проверка статуса последнего запуска (без ожидания интервала). */
   async function checkNow() {
     let run = null;
     try {
-      run = await fetchLatestRun();
+      const runs = await client.listWorkflowRuns({ perPage: 1, branch });
+      run = (runs && runs[0]) || null;
     } catch (error) {
       safeCall(options.onError, error);
       return null;
     }
-
     if (!run) return null;
 
     const key = `${run.id}:${run.status}:${run.conclusion || ''}`;
     if (key !== lastKey) {
       lastKey = key;
-      emit(run);
+      if (run.status === 'completed') {
+        if (run.conclusion === 'success') safeCall(options.onSuccess, run);
+        else if (run.conclusion === 'failure' || run.conclusion === 'cancelled') safeCall(options.onFailure, run);
+        else safeCall(options.onProgress, run);
+      } else {
+        safeCall(options.onProgress, run);
+      }
     }
     return run;
   }
@@ -999,18 +990,13 @@ export function createBuildWatcher(client, options = {}) {
         checkNow().catch(() => {});
       }, intervalMs);
     }
-    if (immediate) {
-      checkNow().catch(() => {});
-    }
+    if (immediate) checkNow().catch(() => {});
   }
 
   function handleVisibility() {
     if (typeof document === 'undefined') return;
-    if (document.hidden) {
-      pause();
-    } else {
-      resume(true);
-    }
+    if (document.hidden) pause();
+    else resume(true);
   }
 
   function start() {
@@ -1035,14 +1021,16 @@ export function createBuildWatcher(client, options = {}) {
 }
 
 /* =========================================================================
-   10. GitHub-клиент
+   11. GitHub-клиент
    ========================================================================= */
 
 function normalizeEntryPath(path) {
-  const normalized = String(path || '').trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
-  if (!normalized) {
-    throw new GitHubError('Передан пустой путь файла');
-  }
+  const normalized = String(path || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '');
+  if (!normalized) throw new GitHubError('Передан пустой путь файла');
   if (normalized.split('/').includes('..')) {
     throw new GitHubError(`Недопустимый путь файла: ${path}`);
   }
@@ -1067,7 +1055,7 @@ function isEmptyRepoResponse(response) {
 }
 
 /**
- * Создание GitHub-клиента для конкретного репозитория.
+ * Создание GitHub-клиента для репозитория.
  * config: { token, owner, repo, branch = 'main' }
  */
 export function createGitHubClient(config = {}) {
@@ -1106,7 +1094,7 @@ export function createGitHubClient(config = {}) {
     };
   }
 
-  /* ---------- Чтение коммитов и веток ---------- */
+  /* ---------- Коммиты и ветки ---------- */
 
   async function getCommitSha(ref) {
     const resp = await request(`/repos/${owner}/${repo}/commits/${encodeURIComponent(ref)}`);
@@ -1126,10 +1114,82 @@ export function createGitHubClient(config = {}) {
     return getCommitSha(branch);
   }
 
-  /** Голова текущей ветки (null при 404 или пустом репозитории). */
   async function tryHead() {
     const sha = await getHeadSha();
     return sha ? { sha, branch } : null;
+  }
+
+  async function listBranches() {
+    const resp = await request(`/repos/${owner}/${repo}/branches`, { query: { per_page: 100 } });
+    if (isEmptyRepoResponse(resp)) return [];
+    if (!resp.ok) return [];
+    return (resp.data || []).map((item) => item && item.name).filter(Boolean);
+  }
+
+  /** Создание ветки (например dev) от текущей/указанной ветки. */
+  async function createBranch(newBranch, fromBranch = null) {
+    const name = String(newBranch || '').trim();
+    if (!name) throw new GitHubError('createBranch: имя ветки обязательно');
+
+    const sourceRef = fromBranch || branch;
+    let sha = await getCommitSha(sourceRef);
+    if (!sha) {
+      // источник недоступен — берём default branch репозитория
+      const repoResp = await request(`/repos/${owner}/${repo}`);
+      if (repoResp.ok && repoResp.data && repoResp.data.default_branch) {
+        sha = await getCommitSha(repoResp.data.default_branch);
+      }
+    }
+    if (!sha) {
+      return { ok: false, reason: 'не найден коммит-источник для создания ветки' };
+    }
+
+    const resp = await request(`/repos/${owner}/${repo}/git/refs`, {
+      method: 'POST',
+      body: { ref: `refs/heads/${name}`, sha }
+    });
+
+    if (resp.ok) {
+      return { ok: true, branch: name, from: sourceRef, sha };
+    }
+    if (resp.status === 422) {
+      return { ok: false, alreadyExists: true, branch: name, details: resp.data };
+    }
+    throw new GitHubError(`Не удалось создать ветку «${name}»: HTTP ${resp.status}`, resp.status, resp.data);
+  }
+
+  /** Слияние ветки head в base (например dev → main) одним запросом. */
+  async function mergeBranch(head, base = null) {
+    const headName = String(head || '').trim();
+    const baseName = String(base || branch).trim();
+    if (!headName) throw new GitHubError('mergeBranch: имя head-ветки обязательно');
+
+    const resp = await request(`/repos/${owner}/${repo}/merges`, {
+      method: 'POST',
+      body: { base: baseName, head: headName }
+    });
+
+    if (resp.status === 409) {
+      return {
+        ok: false,
+        conflict: true,
+        reason: 'конфликт слияния — требуется ручное разрешение',
+        details: resp.data
+      };
+    }
+    if (resp.status === 404) {
+      return { ok: false, reason: 'ветка или репозиторий не найдена', details: resp.data };
+    }
+    if (!resp.ok) {
+      throw new GitHubError(`Слияние «${headName}» → «${baseName}»: HTTP ${resp.status}`, resp.status, resp.data);
+    }
+
+    return {
+      ok: true,
+      merged: resp.data && resp.data.merged !== false,
+      sha: (resp.data && resp.data.sha) || null,
+      message: (resp.data && resp.data.message) || ''
+    };
   }
 
   /* ---------- Чтение файлов ---------- */
@@ -1140,11 +1200,7 @@ export function createGitHubClient(config = {}) {
     });
     if (isEmptyRepoResponse(resp)) return null;
     if (!resp.ok) {
-      throw new GitHubError(
-        `Не удалось прочитать «${path}»: HTTP ${resp.status}`,
-        resp.status,
-        resp.data
-      );
+      throw new GitHubError(`Не удалось прочитать «${path}»: HTTP ${resp.status}`, resp.status, resp.data);
     }
     const data = resp.data;
     if (!data || Array.isArray(data) || data.type !== 'file') return null;
@@ -1162,18 +1218,13 @@ export function createGitHubClient(config = {}) {
     });
     if (isEmptyRepoResponse(resp)) return null;
     if (!resp.ok) {
-      throw new GitHubError(
-        `Не удалось получить sha файла «${path}»: HTTP ${resp.status}`,
-        resp.status,
-        resp.data
-      );
+      throw new GitHubError(`Не удалось получить sha файла «${path}»: HTTP ${resp.status}`, resp.status, resp.data);
     }
     const data = resp.data;
     if (!data || Array.isArray(data) || data.type !== 'file') return null;
     return data.sha || null;
   }
 
-  /** Содержимое трёх файлов памяти проекта (отсутствующие — null). */
   async function getMemoryFiles() {
     const result = {};
     await Promise.all(
@@ -1200,7 +1251,6 @@ export function createGitHubClient(config = {}) {
     return base64DecodeUtf8(data.content || '');
   }
 
-  /** Список всех путей файлов в ветке ([] при 404/409 — пустой репозиторий). */
   async function listAllPaths() {
     const headSha = await getHeadSha();
     if (!headSha) return [];
@@ -1209,13 +1259,11 @@ export function createGitHubClient(config = {}) {
     if (isEmptyRepoResponse(commitResp) || !commitResp.ok || !commitResp.data || !commitResp.data.tree) {
       return [];
     }
-
     const tree = await getTree(commitResp.data.tree.sha);
     if (!tree || !Array.isArray(tree.tree)) return [];
     return tree.tree.filter((item) => item.type === 'blob').map((item) => item.path);
   }
 
-  /** Дерево целиком (null при 404/409). */
   async function getTree(sha, options = {}) {
     const query = options.recursive === false ? undefined : { recursive: '1' };
     const resp = await request(`/repos/${owner}/${repo}/git/trees/${sha}`, { query });
@@ -1224,6 +1272,48 @@ export function createGitHubClient(config = {}) {
       throw new GitHubError(`Не удалось получить дерево ${sha}: HTTP ${resp.status}`, resp.status, resp.data);
     }
     return resp.data;
+  }
+
+  /**
+   * Карта кода репозитория: содержимое .html/.js (кроме тяжёлых библиотек,
+   * для них возвращается только путь) — для карты зависимостей, превью
+   * и проверки связей.
+   */
+  async function getRepoCodeMap() {
+    const headSha = await getHeadSha();
+    const state = { filesMap: {}, heavyPaths: [], paths: [] };
+    if (!headSha) return state;
+
+    const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${headSha}`);
+    if (!commitResp.ok || !commitResp.data || !commitResp.data.tree) return state;
+
+    const tree = await getTree(commitResp.data.tree.sha);
+    if (!tree || !Array.isArray(tree.tree)) return state;
+
+    for (const item of tree.tree) {
+      if (item.type !== 'blob') continue;
+      state.paths.push(item.path);
+
+      const isCode = /\.(?:html?|js|mjs)$/i.test(item.path) && !isIgnoredPath(item.path);
+      if (!isCode) continue;
+
+      const size = Number(item.size) || 0;
+      if (size > HEAVY_LIBRARY_BYTES || /\.min\.js$/i.test(item.path)) {
+        state.heavyPaths.push(item.path);
+        continue;
+      }
+
+      if (item.sha) {
+        try {
+          const content = await getBlobContent(item.sha);
+          if (content !== null) state.filesMap[item.path] = content;
+        } catch {
+          /* файл пропускается — карта строится по остальным */
+        }
+      }
+    }
+
+    return state;
   }
 
   /* ---------- Честная проверка доступа ---------- */
@@ -1285,12 +1375,10 @@ export function createGitHubClient(config = {}) {
       result.ok = result.canPush || result.tokenValid === true;
       result.reason = result.ok
         ? 'Пустой репозиторий: право записи подтверждено — готов к первому коммиту'
-        : 'Пустой репозиторий, но право записи не подтверждено (нет permissions.push и токен невалиден)';
+        : 'Пустой репозиторий, но право записи не подтверждено';
     } else if (result.branchExists) {
       result.ok = result.canPush || result.tokenValid === true;
-      result.reason = result.ok
-        ? 'Доступ подтверждён'
-        : 'Токен не даёт права записи (permissions.push = false)';
+      result.reason = result.ok ? 'Доступ подтверждён' : 'Токен не даёт права записи';
     } else {
       result.ok = result.canPush || result.tokenValid === true;
       result.reason = result.ok
@@ -1301,19 +1389,10 @@ export function createGitHubClient(config = {}) {
     return result;
   }
 
-  /* ---------- Коммит через Git Trees API (атомарно) ---------- */
+  /* ---------- Коммит с авто-ребейзом ---------- */
 
   async function commitViaTrees(entries, message, baseCommitSha) {
-    const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${baseCommitSha}`);
-    if (!commitResp.ok || !commitResp.data || !commitResp.data.tree) {
-      throw new GitHubError(
-        `Не удалось получить дерево коммита-родителя: HTTP ${commitResp.status}`,
-        commitResp.status,
-        commitResp.data
-      );
-    }
-    const baseTreeSha = commitResp.data.tree.sha;
-
+    // Блобы не зависят от базы — создаём один раз
     const treeItems = [];
     for (const entry of entries) {
       if (entry.content === null) {
@@ -1334,75 +1413,93 @@ export function createGitHubClient(config = {}) {
       treeItems.push({ path: entry.path, mode: '100644', type: 'blob', sha: blobResp.data.sha });
     }
 
-    const treeResp = await request(`/repos/${owner}/${repo}/git/trees`, {
-      method: 'POST',
-      body: { base_tree: baseTreeSha, tree: treeItems }
-    });
-    if (!treeResp.ok || !treeResp.data || !treeResp.data.sha) {
-      throw new GitHubError(
-        `Не удалось создать дерево: HTTP ${treeResp.status}`,
-        treeResp.status,
-        treeResp.data
-      );
-    }
+    let baseSha = baseCommitSha;
 
-    const newCommitResp = await request(`/repos/${owner}/${repo}/git/commits`, {
-      method: 'POST',
-      body: {
-        message,
-        tree: treeResp.data.sha,
-        parents: [baseCommitSha]
-      }
-    });
-    if (!newCommitResp.ok || !newCommitResp.data || !newCommitResp.data.sha) {
-      throw new GitHubError(
-        `Не удалось создать коммит: HTTP ${newCommitResp.status}`,
-        newCommitResp.status,
-        newCommitResp.data
-      );
-    }
-
-    const refResp = await request(`/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`, {
-      method: 'PATCH',
-      body: { sha: newCommitResp.data.sha, force: false }
-    });
-
-    if (refResp.status === 422) {
-      const retryHead = await getHeadSha();
-      if (retryHead && retryHead !== baseCommitSha) {
+    // АВТО-РЕБЕЙЗ: две попытки — при устаревшем SHA перечитываем HEAD
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${baseSha}`);
+      if (!commitResp.ok || !commitResp.data || !commitResp.data.tree) {
         throw new GitHubError(
-          'Ветка обновилась во время коммита — повторите попытку',
-          422,
-          refResp.data
+          `Не удалось получить дерево коммита-родителя: HTTP ${commitResp.status}`,
+          commitResp.status,
+          commitResp.data
         );
       }
-      throw new GitHubError('GitHub отклонил обновление ссылки ветки', 422, refResp.data);
-    }
 
-    if (!refResp.ok) {
-      const createRefResp = await request(`/repos/${owner}/${repo}/git/refs`, {
+      const treeResp = await request(`/repos/${owner}/${repo}/git/trees`, {
         method: 'POST',
-        body: { ref: `refs/heads/${branch}`, sha: newCommitResp.data.sha }
+        body: { base_tree: commitResp.data.tree.sha, tree: treeItems }
       });
-      if (!createRefResp.ok) {
+      if (!treeResp.ok || !treeResp.data || !treeResp.data.sha) {
+        throw new GitHubError(`Не удалось создать дерево: HTTP ${treeResp.status}`, treeResp.status, treeResp.data);
+      }
+
+      const newCommitResp = await request(`/repos/${owner}/${repo}/git/commits`, {
+        method: 'POST',
+        body: { message, tree: treeResp.data.sha, parents: [baseSha] }
+      });
+      if (!newCommitResp.ok || !newCommitResp.data || !newCommitResp.data.sha) {
         throw new GitHubError(
-          `Не удалось обновить ветку «${branch}»: HTTP ${refResp.status}`,
-          refResp.status,
-          refResp.data
+          `Не удалось создать коммит: HTTP ${newCommitResp.status}`,
+          newCommitResp.status,
+          newCommitResp.data
         );
       }
+
+      const refResp = await request(
+        `/repos/${owner}/${repo}/git/refs/heads/${encodeURIComponent(branch)}`,
+        { method: 'PATCH', body: { sha: newCommitResp.data.sha, force: false } }
+      );
+
+      if (refResp.ok) {
+        return {
+          ok: true,
+          mode: 'trees',
+          rebased: attempt > 0,
+          commitSha: newCommitResp.data.sha,
+          files: entries.map((entry) => ({
+            path: entry.path,
+            action: entry.content === null ? 'deleted' : 'written'
+          }))
+        };
+      }
+
+      if (refResp.status === 422 || refResp.status === 409) {
+        const freshHead = await getHeadSha();
+        if (freshHead && freshHead !== baseSha) {
+          baseSha = freshHead; // ветка ушла вперёд — молча ребейзимся
+          continue;
+        }
+        throw new GitHubError('GitHub отклонил обновление ссылки ветки', refResp.status, refResp.data);
+      }
+
+      if (refResp.status === 404) {
+        const createRefResp = await request(`/repos/${owner}/${repo}/git/refs`, {
+          method: 'POST',
+          body: { ref: `refs/heads/${branch}`, sha: newCommitResp.data.sha }
+        });
+        if (createRefResp.ok) {
+          return {
+            ok: true,
+            mode: 'trees',
+            branchCreated: true,
+            commitSha: newCommitResp.data.sha,
+            files: entries.map((entry) => ({
+              path: entry.path,
+              action: entry.content === null ? 'deleted' : 'written'
+            }))
+          };
+        }
+      }
+
+      throw new GitHubError(
+        `Не удалось обновить ветку «${branch}»: HTTP ${refResp.status}`,
+        refResp.status,
+        refResp.data
+      );
     }
 
-    return {
-      ok: true,
-      mode: 'trees',
-      commitSha: newCommitResp.data.sha,
-      treeSha: treeResp.data.sha,
-      files: entries.map((entry) => ({
-        path: entry.path,
-        action: entry.content === null ? 'deleted' : 'written'
-      }))
-    };
+    throw new GitHubError('Коммит не удался после авто-ребейза');
   }
 
   /* ---------- Первый коммит в пустой репозиторий (Contents API) ---------- */
@@ -1416,11 +1513,7 @@ export function createGitHubClient(config = {}) {
         results.push({ path: entry.path, action: 'skipped-delete' });
         continue;
       }
-      const body = {
-        message,
-        content: base64EncodeUtf8(entry.content),
-        branch
-      };
+      const body = { message, content: base64EncodeUtf8(entry.content), branch };
       const existingSha = await getFileSha(entry.path);
       if (existingSha) body.sha = existingSha;
 
@@ -1443,7 +1536,7 @@ export function createGitHubClient(config = {}) {
   }
 
   /**
-   * Двухрежимный коммиттер.
+   * Двухрежимный коммиттер с авто-ребейзом.
    * entries: [{ path, content: string | null }] — null означает удаление.
    */
   async function commitEntries(entries, message = 'MindForge: обновление файлов') {
@@ -1464,7 +1557,7 @@ export function createGitHubClient(config = {}) {
       return commitViaTrees(normalized, commitMessage, headSha);
     }
 
-    // Ветка не существует: возможно, репозиторий не пуст, и коммиты есть в другой ветке.
+    // Ветки нет: возможно, репозиторий не пуст — коммиты в другой ветке
     const repoResp = await request(`/repos/${owner}/${repo}`);
     if (repoResp.ok && repoResp.data && repoResp.data.default_branch) {
       const defaultSha = await getCommitSha(repoResp.data.default_branch);
@@ -1473,17 +1566,13 @@ export function createGitHubClient(config = {}) {
           method: 'POST',
           body: { ref: `refs/heads/${branch}`, sha: defaultSha }
         });
-        if (createRefResp.ok) {
-          return commitViaTrees(normalized, commitMessage, defaultSha);
-        }
-        const retryHead = await getHeadSha();
-        if (retryHead) {
-          return commitViaTrees(normalized, commitMessage, retryHead);
+        if (createRefResp.ok || createRefResp.status === 422) {
+          const retryHead = await getHeadSha();
+          if (retryHead) return commitViaTrees(normalized, commitMessage, retryHead);
         }
       }
     }
 
-    // Полностью пустой репозиторий — первый коммит через Contents API.
     return commitViaContentsApi(normalized, commitMessage);
   }
 
@@ -1505,9 +1594,7 @@ export function createGitHubClient(config = {}) {
       entries.push({ path: file.path, content: String(file.content ?? '') });
     }
     for (const path of currentPaths) {
-      if (!wantedPaths.has(path)) {
-        entries.push({ path, content: null });
-      }
+      if (!wantedPaths.has(path)) entries.push({ path, content: null });
     }
 
     const commit = await commitEntries(entries, message);
@@ -1522,25 +1609,31 @@ export function createGitHubClient(config = {}) {
   /** Массовое удаление выбранных файлов (одним атомарным коммитом). */
   async function deleteMultipleFiles(paths, message = 'MindForge: удаление файлов') {
     const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
-    if (!list.length) {
-      return { ok: true, skipped: true, reason: 'пустой список' };
-    }
+    if (!list.length) return { ok: true, skipped: true, reason: 'пустой список' };
     const entries = list.map((path) => ({ path, content: null }));
     const commit = await commitEntries(entries, message);
     return { ok: true, commit, deleted: list };
   }
 
-  /** Полный сброс репозитория к чистому листу (атомарная замена дерева ветки). */
-  async function resetProjectToClean(initialFiles = {}, message = 'MindForge: полный сброс проекта') {
+  /**
+   * Полный сброс репозитория к чистому листу.
+   * initialFiles — файлы, которые нужно сохранить/создать поверх чистого листа.
+   * keepLibs — true: текущая папка libs/ не удаляется.
+   */
+  async function resetProjectToClean(initialFiles = {}, keepLibs = false, message = 'MindForge: полный сброс проекта') {
+    // Совместимость со старой сигнатурой (initialFiles, message)
+    if (typeof keepLibs === 'string') {
+      message = keepLibs;
+      keepLibs = false;
+    }
+
     const source = initialFiles && typeof initialFiles === 'object' && !Array.isArray(initialFiles)
       ? initialFiles
       : {};
 
     const keep = {};
     for (const [path, content] of Object.entries(source)) {
-      if (typeof content === 'string') {
-        keep[normalizeEntryPath(path)] = content;
-      }
+      if (typeof content === 'string') keep[normalizeEntryPath(path)] = content;
     }
     for (const [path, content] of Object.entries(CLEAN_PROJECT_FILES)) {
       if (!(path in keep)) keep[path] = content;
@@ -1548,13 +1641,18 @@ export function createGitHubClient(config = {}) {
 
     const currentPaths = await listAllPaths();
     const entries = [];
+
     for (const path of currentPaths) {
-      entries.push({ path, content: path in keep ? keep[path] : null });
+      if (path in keep) {
+        entries.push({ path, content: keep[path] });
+      } else if (keepLibs && path.startsWith(`${LIBRARY_DIR}/`)) {
+        // библиотеки сохраняются — не трогаем
+      } else {
+        entries.push({ path, content: null });
+      }
     }
     for (const [path, content] of Object.entries(keep)) {
-      if (!currentPaths.includes(path)) {
-        entries.push({ path, content });
-      }
+      if (!currentPaths.includes(path)) entries.push({ path, content });
     }
 
     const commit = await commitEntries(entries, message);
@@ -1562,15 +1660,14 @@ export function createGitHubClient(config = {}) {
       ok: true,
       commit,
       keptFiles: Object.keys(keep),
-      removedFiles: currentPaths.filter((path) => !(path in keep))
+      libsPreserved: Boolean(keepLibs)
     };
   }
 
+  /* ---------- Карта и память ---------- */
+
   /** Обновление блока дерева в ARCHITECTURE.md и коммит. */
-  async function updateArchitectureFile(
-    paths,
-    message = 'MindForge: обновление дерева файлов в ARCHITECTURE.md'
-  ) {
+  async function updateArchitectureFile(paths, message = 'MindForge: обновление дерева файлов в ARCHITECTURE.md') {
     const existing = await getFile('ARCHITECTURE.md');
     const base = existing ? existing.content : defaultArchitectureTemplate();
     const updated = updateArchitectureTree(base, paths);
@@ -1581,29 +1678,14 @@ export function createGitHubClient(config = {}) {
     return { content: updated, commit };
   }
 
-  /**
-   * Полная пересборка карты проекта в ARCHITECTURE.md:
-   * читает все актуальные .html/.js файлы репозитория, строит живую карту
-   * зависимостей и дерево файлов, затем коммитит обновлённый документ.
-   */
-    /* ---------- Живая карта проекта: пересборка и проверка связей ---------- */
-
+  /** Полная пересборка живой карты в ARCHITECTURE.md (дерево + граф). */
   async function rebuildArchitectureMap(options = {}) {
-    const paths = await listAllPaths();
-
-    const filesMap = {};
-    for (const path of paths) {
-      if (/\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)) {
-        const file = await getFile(path);
-        if (file) filesMap[path] = file.content;
-      }
-    }
-
-    const graph = scanProjectGraph(filesMap);
+    const state = await getRepoCodeMap();
+    const graph = scanProjectGraph(state.filesMap, { heavyPaths: state.heavyPaths });
 
     const existing = await getFile('ARCHITECTURE.md');
     let content = existing ? existing.content : defaultArchitectureTemplate();
-    content = updateArchitectureTree(content, paths);
+    content = updateArchitectureTree(content, state.paths);
     content = updateArchitectureGraph(content, graph);
 
     const commit = await commitEntries(
@@ -1615,25 +1697,44 @@ export function createGitHubClient(config = {}) {
   }
 
   /**
-   * Pre-commit проверка связей для готовящегося коммита: автоматически
-   * собирает карту репозитория и вызывает validateImportsAndLinks.
-   * upcomingEntries: [{ path, content }] (content === null — удаление).
+   * Менеджер библиотек: подключает файл библиотеки в libs/, генерирует
+   * шпаргалку libs/<имя>.api.md и обновляет ARCHITECTURE.md — одним коммитом.
    */
-  async function checkLinksForCommit(upcomingEntries, options = {}) {
-    const repoPaths = await listAllPaths();
+  async function indexLibraryFile(path, content) {
+    const normalized = normalizeEntryPath(path);
+    const source = String(content ?? '');
+    const api = buildLibraryApiDoc(normalized, source);
 
-    let repoFilesMap = null;
-    if (options.withOrphans !== false) {
-      repoFilesMap = {};
-      for (const path of repoPaths) {
-        if (/\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)) {
-          const file = await getFile(path);
-          if (file) repoFilesMap[path] = file.content;
-        }
-      }
-    }
+    // Текущее состояние кода для пересборки карты
+    const state = await getRepoCodeMap();
+    const filesMap = { ...state.filesMap, [normalized]: source };
+    const heavyPaths = [...state.heavyPaths];
+    if (isHeavyLibraryFile(normalized, source)) heavyPaths.push(normalized);
 
-    return validateImportsAndLinks(upcomingEntries, repoPaths, { repoFilesMap });
+    const graph = scanProjectGraph(filesMap, { heavyPaths });
+
+    const existing = await getFile('ARCHITECTURE.md');
+    let arch = existing ? existing.content : defaultArchitectureTemplate();
+    const allPaths = [...new Set([...state.paths, normalized, api.apiDocPath])];
+    arch = updateArchitectureTree(arch, allPaths);
+    arch = updateArchitectureGraph(arch, graph);
+
+    const commit = await commitEntries(
+      [
+        { path: normalized, content: source },
+        { path: api.apiDocPath, content: api.apiDocContent },
+        { path: 'ARCHITECTURE.md', content: arch }
+      ],
+      `MindForge: подключение библиотеки ${normalized}`
+    );
+
+    return {
+      ok: true,
+      commit,
+      libraryPath: normalized,
+      apiDocPath: api.apiDocPath,
+      heavy: api.heavy
+    };
   }
 
   /* ---------- Workflow runs ---------- */
@@ -1647,7 +1748,7 @@ export function createGitHubClient(config = {}) {
     const resp = await request(`/repos/${owner}/${repo}/actions/runs`, { query });
     if (isEmptyRepoResponse(resp)) return [];
     if (!resp.ok) {
-      if (resp.status === 403) return []; // Actions отключены для репозитория
+      if (resp.status === 403) return []; // Actions отключены
       throw new GitHubError(
         `Не удалось получить запуски workflow: HTTP ${resp.status}`,
         resp.status,
@@ -1677,7 +1778,6 @@ export function createGitHubClient(config = {}) {
       reason: ''
     };
 
-    // 1. Находим упавший запуск
     let run = null;
     if (options.runId) {
       const runResp = await request(`/repos/${owner}/${repo}/actions/runs/${options.runId}`);
@@ -1699,17 +1799,14 @@ export function createGitHubClient(config = {}) {
     evidence.run = {
       id: run.id,
       name: run.name || 'workflow',
-      workflowName: run.workflow_name || '',
       status: run.status,
       conclusion: run.conclusion,
       htmlUrl: run.html_url || '',
       createdAt: run.created_at || '',
       headBranch: run.head_branch || '',
-      headSha: run.head_sha || '',
       displayTitle: run.display_title || ''
     };
 
-    // 2. Jobs запуска и упавшие шаги
     const jobsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/jobs`, {
       query: { per_page: 100 }
     });
@@ -1728,9 +1825,7 @@ export function createGitHubClient(config = {}) {
         .map((step) => ({
           number: step.number,
           name: step.name,
-          conclusion: step.conclusion,
-          startedAt: step.started_at || '',
-          completedAt: step.completed_at || ''
+          conclusion: step.conclusion
         }));
 
       let annotations = [];
@@ -1746,8 +1841,7 @@ export function createGitHubClient(config = {}) {
               message: ann.message || '',
               title: ann.title || '',
               path: ann.path || '',
-              startLine: ann.start_line || null,
-              endLine: ann.end_line || null
+              startLine: ann.start_line || null
             }));
           }
         } catch {
@@ -1755,21 +1849,18 @@ export function createGitHubClient(config = {}) {
         }
       }
 
-      for (const ann of annotations) {
-        evidence.annotations.push({ ...ann, job: job.name });
-      }
+      for (const ann of annotations) evidence.annotations.push({ ...ann, job: job.name });
 
       evidence.failedJobs.push({
         id: job.id,
         name: job.name || `job-${job.id}`,
         conclusion: job.conclusion,
-        htmlUrl: job.html_url || '',
         failedSteps,
         annotations
       });
     }
 
-    // 3. Содержимое workflows и package.json
+    // Workflows и package.json
     try {
       const paths = await listAllPaths();
       const workflowPaths = paths.filter(
@@ -1785,7 +1876,7 @@ export function createGitHubClient(config = {}) {
       evidence.notes.push(`Не удалось прочитать файлы проекта: ${error.message}`);
     }
 
-    // 4. ZIP-логи запуска
+    // ZIP-логи запуска
     let zipEntries = null;
     try {
       const logsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/logs`, {
@@ -1809,7 +1900,7 @@ export function createGitHubClient(config = {}) {
       evidence.notes.push(`Не удалось распаковать ZIP-логи: ${error.message}`);
     }
 
-    // 5. Распределяем логи по упавшим job'ам
+    // Распределение логов по упавшим job'ам
     if (zipEntries && zipEntries.length) {
       const folderMap = new Map();
       for (const entry of zipEntries) {
@@ -1838,7 +1929,7 @@ export function createGitHubClient(config = {}) {
       }
     }
 
-    // 6. Резервный путь: прямой текстовый лог каждого job
+    // Резерв: прямой текстовый лог каждого job
     if (!Object.keys(evidence.logs).length) {
       for (const job of evidence.failedJobs) {
         if (!job.id) continue;
@@ -1857,7 +1948,6 @@ export function createGitHubClient(config = {}) {
       }
     }
 
-    // 7. Итоговый сводный лог
     evidence.combinedLog = Object.entries(evidence.logs)
       .map(([name, text]) => `===== JOB: ${name} =====\n${text}`)
       .join('\n\n');
@@ -1867,9 +1957,7 @@ export function createGitHubClient(config = {}) {
   }
 
   function normalizeLogKey(name) {
-    return String(name || '')
-      .toLowerCase()
-      .replace(/[^a-zа-я0-9]+/gi, '');
+    return String(name || '').toLowerCase().replace(/[^a-zа-я0-9]+/gi, '');
   }
 
   /* ---------- Генератор «Книги проекта» ---------- */
@@ -1877,64 +1965,49 @@ export function createGitHubClient(config = {}) {
   async function buildProjectCodex(project, memoryFiles = null) {
     const memory = memoryFiles || await getMemoryFiles();
 
-    const paths = [];
-    const items = [];
-
-    const headSha = await getHeadSha();
-    if (headSha) {
-      const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${headSha}`);
-      if (commitResp.ok && commitResp.data && commitResp.data.tree) {
-        const tree = await getTree(commitResp.data.tree.sha);
-        if (tree && Array.isArray(tree.tree)) {
-          for (const item of tree.tree) {
-            if (item.type === 'blob') {
-              paths.push(item.path);
-              items.push(item);
-            }
-          }
-        }
-      }
-    }
-
+    const state = await getRepoCodeMap();
     const files = {};
     const skipped = [];
-    const textItems = items.filter(
-      (item) => isTextFilePath(item.path) && !isIgnoredPath(item.path)
-    );
 
-    for (const item of textItems) {
-      if (Number(item.size) > MAX_CODEX_FILE_BYTES) {
-        skipped.push({ path: item.path, reason: `файл больше ${MAX_CODEX_FILE_BYTES} байт` });
+    const state2 = await getRepoCodeMap(); // пути + размеры уже получены
+    void state; // читаем текстовые файлы отдельно (все, включая .css/.md)
+    for (const path of state2.paths) {
+      if (!isTextFilePath(path) || isIgnoredPath(path)) continue;
+
+      const size = await safeSizeOf(path, state2.heavyPaths);
+      if (Number(size) > MAX_CODEX_FILE_BYTES) {
+        skipped.push({ path, reason: `файл больше ${MAX_CODEX_FILE_BYTES} байт` });
         continue;
       }
+
       let content = null;
       try {
-        const file = await getFile(item.path);
-        if (file) {
-          content = file.content;
-        } else if (item.sha) {
-          const blob = await getBlobContent(item.sha);
-          if (blob !== null) content = blob;
-        }
+        const file = await getFile(path);
+        if (file) content = file.content;
       } catch (error) {
-        skipped.push({ path: item.path, reason: error.message });
+        skipped.push({ path, reason: error.message });
         continue;
       }
       if (content === null) {
-        skipped.push({ path: item.path, reason: 'не удалось прочитать содержимое' });
+        skipped.push({ path, reason: 'не удалось прочитать содержимое' });
         continue;
       }
-      files[item.path] = content;
+      files[path] = content;
     }
 
     return composeProjectCodex({
       project,
-      paths,
+      paths: state2.paths,
       files,
       memory,
       skipped,
       generatedAt: new Date().toISOString()
     });
+  }
+
+  async function safeSizeOf(path, heavyPaths) {
+    // Тяжёлые библиотеки не читаем в кодекс вообще
+    return heavyPaths.includes(path) ? MAX_CODEX_FILE_BYTES + 1 : 0;
   }
 
   /* ---------- Публичный API клиента ---------- */
@@ -1946,12 +2019,16 @@ export function createGitHubClient(config = {}) {
     getCommitSha,
     getHeadSha,
     tryHead,
+    listBranches,
+    createBranch,
+    mergeBranch,
     getFile,
     getFileSha,
     getMemoryFiles,
     getBlobContent,
     listAllPaths,
     getTree,
+    getRepoCodeMap,
     checkAccess,
     commitEntries,
     rollbackToSnapshot,
@@ -1959,7 +2036,7 @@ export function createGitHubClient(config = {}) {
     resetProjectToClean,
     updateArchitectureFile,
     rebuildArchitectureMap,
-    checkLinksForCommit,
+    indexLibraryFile,
     listWorkflowRuns,
     fetchFullFailureEvidence,
     buildProjectCodex
