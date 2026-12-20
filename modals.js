@@ -1,6 +1,16 @@
 /* =========================================================================
-   modals.js — менеджер файлов, шторка «Память 🧠», корзина «+ Файлы»,
-   «Книга проекта», X-Ray превью, Журнал чеков и менеджер библиотек
+   modals.js — менеджер файлов и библиотек, X-Ray превью, «Книга проекта»,
+   «Журнал чеков», шторка памяти с аудитом сирот
+   -------------------------------------------------------------------------
+   • Вкладка «Файлы»: 🔎 глобальный поиск по содержимому, дерево с Sync,
+     редактор, «＋ Новый файл», чекбоксы для массового удаления,
+     «✂️ Разделить модуль» (>450 строк), «📦 Добавить библиотеку (JS / CDN)»
+     (загрузка по URL в libs/ + шпаргалка .api.md через indexLibraryFile),
+     кольцо точек с ⭐ вехами и «Сбросить проект до нуля».
+   • X-Ray превью: Blob URL с переписанными путями, консоль 📟,
+     мост «🩺 Передать ошибку Доктору».
+   • PROJECT_CODEX.md: сборка, экспорт, коммит и разворачивание из файла.
+   • Журнал чеков (25 запросов). Шторка памяти: «🔄 Карта» и «🔍 Аудит сирот».
    ========================================================================= */
 
 import {
@@ -22,7 +32,7 @@ import {
   clearReceipts
 } from './db.js';
 
-import { copyToClipboard, exportFileReliably } from './net.js';
+import { copyToClipboard, exportFileReliably, universalFetch } from './net.js';
 
 import {
   validateFilesSyntax,
@@ -120,7 +130,6 @@ function field(labelText, control, hint) {
 const INLINE_INPUT_STYLE =
   'width:100%;padding:8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border-2);color:var(--text-1);';
 
-/** Динамическое полноэкранное модальное окно (если нет в index.html). */
 function ensureModal(id, title) {
   let modal = document.getElementById(id);
   if (modal) return modal;
@@ -147,7 +156,6 @@ function ensureModal(id, title) {
   return modal;
 }
 
-/** Активный контекст: проект + профиль ключа + GitHub-клиент. */
 async function getActiveContext() {
   const chat = getChatState();
   const projectId = chat ? chat.activeProjectId : null;
@@ -301,7 +309,6 @@ export function bindDrawerMenu() {
   if (previewBtn) previewBtn.addEventListener('click', openPreviewFromRepo);
 }
 
-/** Живая ссылка GitHub Pages 🌐. */
 export function openGitHubPages() {
   getActiveContext().then(({ project }) => {
     if (!project || !project.owner || !project.repo) {
@@ -313,7 +320,7 @@ export function openGitHubPages() {
 }
 
 /* =========================================================================
-   3. X-Ray предпросмотр: сборщик виртуального превью
+   3. X-Ray предпросмотр
    ========================================================================= */
 
 function mimeForPath(path) {
@@ -405,7 +412,6 @@ function rewriteHtml(html, basePath, blobUrls) {
   return out;
 }
 
-/** Перехватчик ошибок + перехват консоли, вшиваемые в документ превью. */
 function buildErrorInterceptorScript() {
   return [
     '<script id="mf-preview-guard">',
@@ -430,6 +436,9 @@ function buildErrorInterceptorScript() {
     "    push((reason && reason.message) || String(reason), reason && reason.stack);",
     "    post('mf-preview-error', { errors: errors.slice(-3), consoleError: String((reason && reason.message) || reason) });",
     '  });',
+    "  document.addEventListener('touchstart', function (e) {",
+    "    post('mf-preview-console', { level: 'info', text: 'касание: ' + (e.touches && e.touches[0] ? Math.round(e.touches[0].clientX) + ',' + Math.round(e.touches[0].clientY) : '—') });",
+    '  }, true);',
     '  ["log", "warn", "error", "info"].forEach(function (level) {',
     '    var original = console[level];',
     '    console[level] = function () {',
@@ -494,7 +503,6 @@ function generateHarnessHtml(blobUrls) {
   return lines.join('\n');
 }
 
-/** Сборщик виртуального превью: файлы → Blob URL с переписанными путями. */
 export function buildVirtualPreview(filesMap, options = {}) {
   const map = filesMap && typeof filesMap === 'object' ? filesMap : {};
   const blobUrls = {};
@@ -626,7 +634,6 @@ function openPreviewWithMap(filesMap, sourceLabel) {
   modal.hidden = false;
 }
 
-/** Превью из файлов ответа Техника (до коммита). */
 export function openPreviewForFiles(files) {
   const filesMap = {};
   for (const file of files || []) {
@@ -637,7 +644,6 @@ export function openPreviewForFiles(files) {
   openPreviewWithMap(filesMap, 'Превью из ответа Техника');
 }
 
-/** Превью всего репозитория — кнопка ▶ в шапке проекта. */
 export async function openPreviewFromRepo() {
   const ctx = await getActiveContext();
   if (ctx.reason) {
@@ -734,13 +740,14 @@ function bindPreviewControls() {
 }
 
 /* =========================================================================
-   4. Вкладка «Файлы»: дерево, кольцо точек, удаление, сброс
+   4. Вкладка «Файлы»: поиск, дерево, кольцо точек, удаление, сброс
    ========================================================================= */
 
 const filesState = {
   selected: new Set(),
   newFileMode: false,
-  deleteBtn: null
+  deleteBtn: null,
+  searchMode: false
 };
 
 export async function refreshFilesView() {
@@ -781,6 +788,19 @@ export async function refreshFilesView() {
     })
   );
 
+  // 🔎 Глобальный поиск по коду
+  toolbar.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary btn-mini',
+      text: '🔎 Поиск по коду',
+      onclick: () => {
+        filesState.searchMode = !filesState.searchMode;
+        refreshFilesView();
+      }
+    })
+  );
+
   toolbar.appendChild(
     h('button', {
       type: 'button',
@@ -797,8 +817,8 @@ export async function refreshFilesView() {
     h('button', {
       type: 'button',
       class: 'btn btn-secondary btn-mini',
-      text: '📦 Библиотеки (Libs)',
-      onclick: openLibrariesManager
+      text: '📦 Добавить библиотеку (JS / CDN)',
+      onclick: openLibraryManager
     })
   );
 
@@ -828,6 +848,10 @@ export async function refreshFilesView() {
     })
   );
   view.appendChild(toolbar);
+
+  if (filesState.searchMode) {
+    view.appendChild(buildSearchPanel(ctx));
+  }
 
   if (filesState.newFileMode) {
     view.appendChild(buildNewFileForm(ctx));
@@ -861,6 +885,97 @@ export async function refreshFilesView() {
 
   view.appendChild(await buildCheckpointsSection(ctx));
   updateDeleteButton();
+}
+
+/** 🔎 Панель глобального поиска по содержимому файлов репозитория. */
+function buildSearchPanel(ctx) {
+  const panel = h('div', { class: 'paste-area', style: 'margin:8px;' });
+  panel.appendChild(h('div', { class: 'paste-area-label', text: '🔎 Поиск по содержимому всех файлов:' }));
+
+  const input = h('input', {
+    type: 'search',
+    placeholder: 'Например: function startGame или onClick',
+    style: INLINE_INPUT_STYLE
+  });
+
+  const results = h('div', { class: 'view', style: 'overflow:auto;max-height:40vh;' });
+
+  const doSearch = async () => {
+    const query = input.value.trim().toLowerCase();
+    results.innerHTML = '';
+
+    if (query.length < 2) {
+      results.appendChild(h('div', { class: 'form-hint', text: 'Введите минимум 2 символа.' }));
+      return;
+    }
+
+    results.appendChild(h('div', { class: 'form-hint', text: '⏳ Ищем…' }));
+
+    try {
+      const state = await ctx.client.getRepoCodeMap();
+      const matches = [];
+
+      for (const [path, content] of Object.entries(state.filesMap)) {
+        const lines = String(content).split('\n');
+        for (let i = 0; i < lines.length; i += 1) {
+          if (lines[i].toLowerCase().includes(query)) {
+            matches.push({ path, line: i + 1, text: lines[i].trim().slice(0, 120) });
+            if (matches.length >= 50) break;
+          }
+        }
+        if (matches.length >= 50) break;
+      }
+
+      results.innerHTML = '';
+
+      if (!matches.length) {
+        results.appendChild(h('div', { class: 'form-hint', text: 'Совпадений не найдено.' }));
+        return;
+      }
+
+      for (const match of matches) {
+        results.appendChild(
+          h('div', {
+            class: 'file-card-row',
+            style: 'padding:5px 8px;font-size:11px;',
+            text: `${match.path}:${match.line} — ${match.text}`
+          })
+        );
+      }
+    } catch (error) {
+      results.innerHTML = '';
+      results.appendChild(
+        h('div', { class: 'form-hint', text: `Ошибка поиска: ${error.message}` })
+      );
+    }
+  };
+
+  const row = h('div', { class: 'paste-area-row' });
+  row.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-primary btn-mini',
+      text: '🔍 Найти',
+      onclick: doSearch
+    })
+  );
+  row.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      text: 'Закрыть',
+      onclick: () => {
+        filesState.searchMode = false;
+        refreshFilesView();
+      }
+    })
+  );
+
+  panel.appendChild(input);
+  panel.appendChild(row);
+  panel.appendChild(results);
+
+  return panel;
 }
 
 function buildEmptyRepoPlate(ctx) {
@@ -1180,7 +1295,7 @@ async function handleProjectReset() {
   );
   if (!confirmed) return;
 
-  const keepLibs = window.confirm('Сохранить папку сторонних библиотек libs/?');
+  const keepLibs = window.confirm('Сохранить папку сторонних библиотек libs/? (Отмена = очистить всё подчистую)');
   if (!window.confirm('Повторное подтверждение: действие необратимо. Продолжить?')) return;
 
   try {
@@ -1378,10 +1493,10 @@ function buildCheckpointRow(cp, ctx, isPinned) {
 }
 
 /* =========================================================================
-   5. Менеджер библиотек (Libs)
+   5. Менеджер библиотек: вставка кода ИЛИ загрузка по CDN-ссылке
    ========================================================================= */
 
-async function openLibrariesManager() {
+async function openLibraryManager() {
   const ctx = await getActiveContext();
   if (ctx.reason) {
     toast('Нет доступа к GitHub — проверьте профиль ключа', 'warning');
@@ -1396,7 +1511,7 @@ async function openLibrariesManager() {
   body.appendChild(
     h('p', {
       class: 'form-hint',
-      text: 'Подключение библиотеки в libs/ генерирует компактную шпаргалку <имя>.api.md с публичным API и помечает тяжёлый файл в ARCHITECTURE.md как «читать только .api.md».'
+      text: 'Подключение библиотеки в libs/ генерирует компактную шпаргалку <имя>.api.md с публичным API. Можно вставить код вручную или скачать по CDN-ссылке.'
     })
   );
 
@@ -1425,6 +1540,9 @@ async function openLibrariesManager() {
   }
   body.appendChild(list);
 
+  // --- Способ 1: вставка кода вручную ---
+  body.appendChild(h('h4', { class: 'role-title', text: 'Способ 1 — вставить код библиотеки' }));
+
   const nameInput = h('input', {
     type: 'text',
     placeholder: 'libs/library.js',
@@ -1440,13 +1558,26 @@ async function openLibrariesManager() {
   body.appendChild(field('Путь в libs/', nameInput));
   body.appendChild(field('Код библиотеки', contentInput));
 
-  const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;' });
+  // --- Способ 2: загрузка по CDN-ссылке ---
+  body.appendChild(h('h4', { class: 'role-title', text: 'Способ 2 — скачать по CDN-ссылке' }));
+
+  const cdnUrlInput = h('input', {
+    type: 'url',
+    placeholder: 'https://cdn.jsdelivr.net/npm/library@1/dist/library.min.js',
+    style: INLINE_INPUT_STYLE
+  });
+
+  body.appendChild(field('Ссылка CDN (js/css)', cdnUrlInput));
+
+  const cdnStatus = h('div', { class: 'form-hint', text: 'Библиотека будет скачана и сохранена в libs/.' });
+
+  const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;flex-wrap:wrap;' });
 
   actions.appendChild(
     h('button', {
       type: 'button',
       class: 'btn btn-primary',
-      text: '📦 Подключить библиотеку',
+      text: '📦 Подключить вставленный код',
       onclick: async () => {
         const path = nameInput.value.trim().replace(/^\/+/, '');
         const content = contentInput.value;
@@ -1473,6 +1604,69 @@ async function openLibrariesManager() {
           modal.hidden = true;
         } catch (error) {
           toast(`Не удалось подключить библиотеку: ${error.message}`, 'error', 6000);
+        }
+      }
+    })
+  );
+
+  actions.appendChild(
+    h('button', {
+      type: 'button',
+      class: 'btn btn-secondary',
+      text: '🌐 Скачать с CDN',
+      onclick: async () => {
+        const cdnUrl = cdnUrlInput.value.trim();
+        if (!cdnUrl || !/^https?:\/\//i.test(cdnUrl)) {
+          toast('Укажите корректную ссылку CDN', 'warning');
+          return;
+        }
+
+        cdnStatus.textContent = '⏳ Скачиваем библиотеку…';
+        try {
+          const response = await universalFetch(cdnUrl, {
+            method: 'GET',
+            responseType: 'text',
+            timeout: 60000,
+            retries: 1
+          });
+
+          if (!response.ok) {
+            cdnStatus.textContent = `❌ Ошибка скачивания: HTTP ${response.status}`;
+            toast(`CDN ответил HTTP ${response.status}`, 'error', 5000);
+            return;
+          }
+
+          const content = typeof response.data === 'string' ? response.data : String(response.data ?? '');
+          if (!content) {
+            cdnStatus.textContent = '❌ Ответ пустой.';
+            return;
+          }
+
+          // Имя файла из URL: libs/<basename>
+          let basename = 'library.js';
+          try {
+            const urlObj = new URL(cdnUrl);
+            const segments = urlObj.pathname.split('/').filter(Boolean);
+            basename = segments[segments.length - 1] || 'library.js';
+          } catch {
+            basename = 'library.js';
+          }
+          const finalPath = `${LIBRARY_DIR}/${basename.replace(/[\\/:*?"<>|]/g, '_')}`;
+
+          const secretScan = scanFilesForSecrets([{ path: finalPath, content }]);
+          if (!secretScan.ok) {
+            cdnStatus.textContent = '🔑 В скачанном коде обнаружен живой ключ — подключение заблокировано.';
+            return;
+          }
+
+          const result = await ctx.client.indexLibraryFile(finalPath, content);
+          cdnStatus.textContent = `✅ Библиотека сохранена: ${finalPath} (шпаргалка: ${result.apiDocPath})`;
+          toast(`Библиотека с CDN подключена: ${result.apiDocPath}`, 'success', 6000);
+          notifyCommit('library-index');
+          modal.hidden = true;
+        } catch (error) {
+          cdnStatus.textContent = `❌ Ошибка: ${error.message}`;
+          toast(`Не удалось скачать библиотеку: ${error.message}`, 'error', 6000);
         }
       }
     })
@@ -1638,7 +1832,7 @@ export async function openRepoFilesPicker() {
 }
 
 /* =========================================================================
-   7. Шторка «Память проекта 🧠»
+   7. Шторка «Память проекта 🧠» с картой и аудитом сирот
    ========================================================================= */
 
 const memoryState = {
@@ -1823,7 +2017,6 @@ async function saveMemoryDoc(docName, contentText) {
   }
 }
 
-/** 🔄 Карта: пересборка живого дерева и графа зависимостей. */
 async function handleRebuildMap() {
   const ctx = await getActiveContext();
   if (ctx.reason) {
@@ -1839,6 +2032,39 @@ async function handleRebuildMap() {
     await loadMemoryFiles();
   } catch (error) {
     toast(`Не удалось пересобрать карту: ${error.message}`, 'error', 6000);
+  }
+}
+
+/** 🔍 Аудит файлов-сирот: .js, на которые никто не ссылается. */
+async function handleOrphanAudit() {
+  const ctx = await getActiveContext();
+  if (ctx.reason) {
+    toast('Нет доступа к GitHub', 'warning');
+    return;
+  }
+
+  toast('🔍 Проводим аудит файлов-сирот…', 'info', 3000);
+
+  try {
+    const state = await ctx.client.getRepoCodeMap();
+    const links = validateImportsAndLinks([], state.paths, { repoFilesMap: state.filesMap });
+
+    const orphans = links.orphans || [];
+
+    if (!orphans.length) {
+      toast('✅ Сирот не найдено — все файлы используются', 'success');
+      return;
+    }
+
+    const list = orphans.slice(0, 10).map((path) => `• ${path}`).join('\n');
+    const confirmed = window.confirm(
+      `Найдено файлов-сирот: ${orphans.length}\n\n${list}${orphans.length > 10 ? '\n…' : ''}\n\nОткрыть вкладку «Файлы» для удаления?`
+    );
+    if (confirmed) {
+      switchView('files');
+    }
+  } catch (error) {
+    toast(`Ошибка аудита: ${error.message}`, 'error', 6000);
   }
 }
 
@@ -2027,7 +2253,7 @@ async function restoreFromCodex(file) {
 }
 
 /* =========================================================================
-   9. Журнал чеков по запросам
+   9. Журнал чеков
    ========================================================================= */
 
 export async function openReceiptsModal() {
@@ -2141,7 +2367,7 @@ export async function openReceiptsModal() {
 }
 
 /* =========================================================================
-   10. Вкладка «Проекты»: список + редактирование Паспорта на лету
+   10. Вкладка «Проекты»
    ========================================================================= */
 
 export async function renderProjectsView() {
@@ -2362,7 +2588,7 @@ function buildProjectCard(project, activeProjectId, keyProfiles) {
 }
 
 /* =========================================================================
-   11. Инициализация слушателей модальных окон
+   11. Инициализация
    ========================================================================= */
 
 let modalsInitialized = false;
@@ -2384,6 +2610,25 @@ export function initModals() {
 
   const rebuildMapBtn = document.getElementById('btn-rebuild-map');
   if (rebuildMapBtn) rebuildMapBtn.addEventListener('click', handleRebuildMap);
+
+  // 🔍 Аудит файлов-сирот — кнопка добавляется в тулбар шторки памяти
+  const memoryHeader = document.querySelector('#modal-memory-drawer .modal-header');
+  if (memoryHeader && !document.getElementById('btn-orphan-audit')) {
+    const auditBtn = h('button', {
+      id: 'btn-orphan-audit',
+      type: 'button',
+      class: 'btn btn-ghost btn-mini',
+      title: 'Найти файлы-сироты',
+      text: '🔍 Сироты'
+    });
+    auditBtn.addEventListener('click', handleOrphanAudit);
+    const closeBtn = document.getElementById('btn-memory-close');
+    if (closeBtn && closeBtn.parentNode) {
+      closeBtn.parentNode.insertBefore(auditBtn, closeBtn);
+    } else {
+      memoryHeader.appendChild(auditBtn);
+    }
+  }
 
   const docTabs = document.getElementById('memory-doc-tabs');
   if (docTabs) {
