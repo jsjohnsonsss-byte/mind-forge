@@ -1,0 +1,10 @@
+{
+  "appId": "com.mindforge.studio",
+  "appName": "MindForge",
+  "webDir": "www",
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  }
+}
