@@ -1586,16 +1586,14 @@ export function createGitHubClient(config = {}) {
    * читает все актуальные .html/.js файлы репозитория, строит живую карту
    * зависимостей и дерево файлов, затем коммитит обновлённый документ.
    */
+    /* ---------- Живая карта проекта: пересборка и проверка связей ---------- */
+
   async function rebuildArchitectureMap(options = {}) {
     const paths = await listAllPaths();
 
     const filesMap = {};
     for (const path of paths) {
-      if (
-        /\.(?:html?|js|mjs)$/i.test(path) &&
-        !isIgnoredPath(path) &&
-        isTextFilePath(path)
-      ) {
+      if (/\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)) {
         const file = await getFile(path);
         if (file) filesMap[path] = file.content;
       }
@@ -1613,4 +1611,357 @@ export function createGitHubClient(config = {}) {
       options.message || 'MindForge: пересборка живой карты проекта'
     );
 
-    return { graph
+    return { graph, content, commit };
+  }
+
+  /**
+   * Pre-commit проверка связей для готовящегося коммита: автоматически
+   * собирает карту репозитория и вызывает validateImportsAndLinks.
+   * upcomingEntries: [{ path, content }] (content === null — удаление).
+   */
+  async function checkLinksForCommit(upcomingEntries, options = {}) {
+    const repoPaths = await listAllPaths();
+
+    let repoFilesMap = null;
+    if (options.withOrphans !== false) {
+      repoFilesMap = {};
+      for (const path of repoPaths) {
+        if (/\.(?:html?|js|mjs)$/i.test(path) && !isIgnoredPath(path)) {
+          const file = await getFile(path);
+          if (file) repoFilesMap[path] = file.content;
+        }
+      }
+    }
+
+    return validateImportsAndLinks(upcomingEntries, repoPaths, { repoFilesMap });
+  }
+
+  /* ---------- Workflow runs ---------- */
+
+  async function listWorkflowRuns(options = {}) {
+    const query = { per_page: options.perPage || 20 };
+    if (options.status) query.status = options.status;
+    if (options.branch) query.branch = options.branch;
+    if (options.event) query.event = options.event;
+
+    const resp = await request(`/repos/${owner}/${repo}/actions/runs`, { query });
+    if (isEmptyRepoResponse(resp)) return [];
+    if (!resp.ok) {
+      if (resp.status === 403) return []; // Actions отключены для репозитория
+      throw new GitHubError(
+        `Не удалось получить запуски workflow: HTTP ${resp.status}`,
+        resp.status,
+        resp.data
+      );
+    }
+    return (resp.data && resp.data.workflow_runs) || [];
+  }
+
+  /* ---------- Полный захват улик упавшей сборки ---------- */
+
+  async function fetchFullFailureEvidence(options = {}) {
+    const evidence = {
+      ok: false,
+      generatedAt: new Date().toISOString(),
+      repo: `${owner}/${repo}`,
+      branch,
+      run: null,
+      failedJobs: [],
+      annotations: [],
+      workflowFiles: {},
+      packageJson: null,
+      logs: {},
+      combinedLog: '',
+      truncated: false,
+      notes: [],
+      reason: ''
+    };
+
+    // 1. Находим упавший запуск
+    let run = null;
+    if (options.runId) {
+      const runResp = await request(`/repos/${owner}/${repo}/actions/runs/${options.runId}`);
+      if (runResp.ok) run = runResp.data;
+    }
+    if (!run) {
+      const failedRuns = await listWorkflowRuns({ status: 'failure', perPage: 10 });
+      run = failedRuns[0] || null;
+    }
+    if (!run) {
+      const anyRuns = await listWorkflowRuns({ perPage: 10 });
+      run = anyRuns[0] || null;
+    }
+    if (!run) {
+      evidence.reason = 'В репозитории нет запусков workflow';
+      return evidence;
+    }
+
+    evidence.run = {
+      id: run.id,
+      name: run.name || 'workflow',
+      workflowName: run.workflow_name || '',
+      status: run.status,
+      conclusion: run.conclusion,
+      htmlUrl: run.html_url || '',
+      createdAt: run.created_at || '',
+      headBranch: run.head_branch || '',
+      headSha: run.head_sha || '',
+      displayTitle: run.display_title || ''
+    };
+
+    // 2. Jobs запуска и упавшие шаги
+    const jobsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/jobs`, {
+      query: { per_page: 100 }
+    });
+    const jobs = jobsResp.ok && jobsResp.data && Array.isArray(jobsResp.data.jobs)
+      ? jobsResp.data.jobs
+      : [];
+
+    const failedJobs = jobs.filter(
+      (job) => job.conclusion === 'failure' || job.conclusion === 'cancelled'
+    );
+    const targetJobs = failedJobs.length ? failedJobs : jobs;
+
+    for (const job of targetJobs) {
+      const failedSteps = (job.steps || [])
+        .filter((step) => step.conclusion === 'failure')
+        .map((step) => ({
+          number: step.number,
+          name: step.name,
+          conclusion: step.conclusion,
+          startedAt: step.started_at || '',
+          completedAt: step.completed_at || ''
+        }));
+
+      let annotations = [];
+      if (job.id) {
+        try {
+          const annResp = await request(
+            `/repos/${owner}/${repo}/check-runs/${job.id}/annotations`,
+            { query: { per_page: 100 } }
+          );
+          if (annResp.ok && Array.isArray(annResp.data)) {
+            annotations = annResp.data.map((ann) => ({
+              level: ann.annotation_level || 'failure',
+              message: ann.message || '',
+              title: ann.title || '',
+              path: ann.path || '',
+              startLine: ann.start_line || null,
+              endLine: ann.end_line || null
+            }));
+          }
+        } catch {
+          annotations = [];
+        }
+      }
+
+      for (const ann of annotations) {
+        evidence.annotations.push({ ...ann, job: job.name });
+      }
+
+      evidence.failedJobs.push({
+        id: job.id,
+        name: job.name || `job-${job.id}`,
+        conclusion: job.conclusion,
+        htmlUrl: job.html_url || '',
+        failedSteps,
+        annotations
+      });
+    }
+
+    // 3. Содержимое workflows и package.json
+    try {
+      const paths = await listAllPaths();
+      const workflowPaths = paths.filter(
+        (path) => path.startsWith('.github/workflows/') && /\.ya?ml$/i.test(path)
+      );
+      for (const workflowPath of workflowPaths) {
+        const file = await getFile(workflowPath);
+        if (file) evidence.workflowFiles[workflowPath] = file.content;
+      }
+      const packageFile = await getFile('package.json');
+      evidence.packageJson = packageFile ? packageFile.content : null;
+    } catch (error) {
+      evidence.notes.push(`Не удалось прочитать файлы проекта: ${error.message}`);
+    }
+
+    // 4. ZIP-логи запуска
+    let zipEntries = null;
+    try {
+      const logsResp = await request(`/repos/${owner}/${repo}/actions/runs/${run.id}/logs`, {
+        responseType: 'arraybuffer',
+        timeout: 120000,
+        retries: 1
+      });
+
+      if (logsResp.ok && logsResp.data) {
+        const bytes = new Uint8Array(logsResp.data);
+        if (bytes.length > 4 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
+          zipEntries = await unpackZipEntries(logsResp.data);
+        } else {
+          const text = new TextDecoder('utf-8').decode(bytes);
+          if (text) evidence.logs.run = extractErrorWindow(text, MAX_EVIDENCE_CHARS);
+        }
+      } else {
+        evidence.notes.push(`ZIP-логи недоступны (HTTP ${logsResp.status})`);
+      }
+    } catch (error) {
+      evidence.notes.push(`Не удалось распаковать ZIP-логи: ${error.message}`);
+    }
+
+    // 5. Распределяем логи по упавшим job'ам
+    if (zipEntries && zipEntries.length) {
+      const folderMap = new Map();
+      for (const entry of zipEntries) {
+        const parts = entry.name.split('/');
+        const folder = parts.length > 1 ? parts[0] : '';
+        const key = normalizeLogKey(folder);
+        if (!folderMap.has(key)) folderMap.set(key, []);
+        folderMap.get(key).push(entry);
+      }
+
+      for (const job of evidence.failedJobs) {
+        const key = normalizeLogKey(job.name);
+        let entriesForJob = folderMap.get(key);
+        if (!entriesForJob || !entriesForJob.length) {
+          const all = [];
+          for (const list of folderMap.values()) all.push(...list);
+          entriesForJob = all;
+        }
+        entriesForJob = [...entriesForJob].sort((a, b) => a.name.localeCompare(b.name, 'en'));
+        const raw = entriesForJob.map((entry) => entry.text).join('\n');
+        if (raw) {
+          const windowed = extractErrorWindow(raw, MAX_EVIDENCE_CHARS);
+          evidence.logs[job.name] = windowed;
+          if (windowed.length >= MAX_EVIDENCE_CHARS) evidence.truncated = true;
+        }
+      }
+    }
+
+    // 6. Резервный путь: прямой текстовый лог каждого job
+    if (!Object.keys(evidence.logs).length) {
+      for (const job of evidence.failedJobs) {
+        if (!job.id) continue;
+        try {
+          const jobLogResp = await request(
+            `/repos/${owner}/${repo}/actions/jobs/${job.id}/logs`,
+            { responseType: 'text', timeout: 120000, retries: 1 }
+          );
+          if (jobLogResp.ok && typeof jobLogResp.data === 'string' && jobLogResp.data) {
+            evidence.logs[job.name] = extractErrorWindow(jobLogResp.data, MAX_EVIDENCE_CHARS);
+            evidence.truncated = evidence.truncated || jobLogResp.data.length > MAX_EVIDENCE_CHARS;
+          }
+        } catch {
+          evidence.notes.push(`Лог job «${job.name}» недоступен`);
+        }
+      }
+    }
+
+    // 7. Итоговый сводный лог
+    evidence.combinedLog = Object.entries(evidence.logs)
+      .map(([name, text]) => `===== JOB: ${name} =====\n${text}`)
+      .join('\n\n');
+
+    evidence.ok = true;
+    return evidence;
+  }
+
+  function normalizeLogKey(name) {
+    return String(name || '')
+      .toLowerCase()
+      .replace(/[^a-zа-я0-9]+/gi, '');
+  }
+
+  /* ---------- Генератор «Книги проекта» ---------- */
+
+  async function buildProjectCodex(project, memoryFiles = null) {
+    const memory = memoryFiles || await getMemoryFiles();
+
+    const paths = [];
+    const items = [];
+
+    const headSha = await getHeadSha();
+    if (headSha) {
+      const commitResp = await request(`/repos/${owner}/${repo}/git/commits/${headSha}`);
+      if (commitResp.ok && commitResp.data && commitResp.data.tree) {
+        const tree = await getTree(commitResp.data.tree.sha);
+        if (tree && Array.isArray(tree.tree)) {
+          for (const item of tree.tree) {
+            if (item.type === 'blob') {
+              paths.push(item.path);
+              items.push(item);
+            }
+          }
+        }
+      }
+    }
+
+    const files = {};
+    const skipped = [];
+    const textItems = items.filter(
+      (item) => isTextFilePath(item.path) && !isIgnoredPath(item.path)
+    );
+
+    for (const item of textItems) {
+      if (Number(item.size) > MAX_CODEX_FILE_BYTES) {
+        skipped.push({ path: item.path, reason: `файл больше ${MAX_CODEX_FILE_BYTES} байт` });
+        continue;
+      }
+      let content = null;
+      try {
+        const file = await getFile(item.path);
+        if (file) {
+          content = file.content;
+        } else if (item.sha) {
+          const blob = await getBlobContent(item.sha);
+          if (blob !== null) content = blob;
+        }
+      } catch (error) {
+        skipped.push({ path: item.path, reason: error.message });
+        continue;
+      }
+      if (content === null) {
+        skipped.push({ path: item.path, reason: 'не удалось прочитать содержимое' });
+        continue;
+      }
+      files[item.path] = content;
+    }
+
+    return composeProjectCodex({
+      project,
+      paths,
+      files,
+      memory,
+      skipped,
+      generatedAt: new Date().toISOString()
+    });
+  }
+
+  /* ---------- Публичный API клиента ---------- */
+  return {
+    owner,
+    repo,
+    branch,
+    request,
+    getCommitSha,
+    getHeadSha,
+    tryHead,
+    getFile,
+    getFileSha,
+    getMemoryFiles,
+    getBlobContent,
+    listAllPaths,
+    getTree,
+    checkAccess,
+    commitEntries,
+    rollbackToSnapshot,
+    deleteMultipleFiles,
+    resetProjectToClean,
+    updateArchitectureFile,
+    rebuildArchitectureMap,
+    checkLinksForCommit,
+    listWorkflowRuns,
+    fetchFullFailureEvidence,
+    buildProjectCodex
+  };
+}
