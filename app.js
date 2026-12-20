@@ -5,19 +5,13 @@
      1. ДО обращения к IndexedDB и сети: обработчики кликов на все 4 нижние
         вкладки, меню ☰, 4 комнаты и кнопки шапки — каждый блок в независимом
         try/catch с выводом ошибки в закрываемый красный баннер.
-     2. Сброс зависших статусов запросов (resetStuckStatuses из db.js),
-        восстановление недописанных черновиков (checkStreamDraft) и
-        сканирование аварийных «горячих слотов» (listCrashSlots).
-     3. Фоновый наблюдатель сборок GitHub Actions: после каждого коммита
-        (событие 'mindforge:commit') проверяет статус каждые 12 секунд.
-        Успех → «✅ Сборка готова!»; падение → плашка «❌ Сборка упала».
-   -------------------------------------------------------------------------
-   ЗАЩИТА ОТ ДУБЛЕЙ РЕНДЕРА: событие 'mindforge:view-change' отправляется
-   ровно один раз на клик по вкладке. Аварийный обработчик в этом файле
-   отправляет событие ТОЛЬКО если движок чата не загрузился; при нормальной
-   работе событие шлёт chat-ui (switchView). Раньше событие уходило дважды,
-   и два одновременных асинхронных рендера добавляли список проектов/файлов
-   по два раза.
+     2. Перехват системной кнопки «Назад» Android (registerBackHandler):
+        закрывает открытые модальные окна → drawer; если ничего не открыто —
+        событие не поглощается.
+     3. Сброс зависших статусов (resetStuckStatuses), восстановление
+        черновиков (checkStreamDraft), проверка аварийного crash_slot.
+     4. Фоновый наблюдатель сборок GitHub Actions с авто-паузой при
+        сворачивании: «✅ Сборка готова!» / плашка «❌ Сборка упала».
    ========================================================================= */
 
 import {
@@ -43,6 +37,7 @@ import {
   getActiveKeyId
 } from './db.js';
 
+import { registerBackHandler } from './net.js';
 import { createGitHubClient, createBuildWatcher } from './github.js';
 
 /* =========================================================================
@@ -73,7 +68,6 @@ function toast(message, type = 'info', timeout) {
   }
 }
 
-/** Локальный хелпер для динамических блоков восстановления. */
 function h(tag, attrs = {}, children = []) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs || {})) {
@@ -105,14 +99,8 @@ function h(tag, attrs = {}, children = []) {
    2. Нижние вкладки: мгновенная визуальная реакция БЕЗ дубля события
    ========================================================================= */
 
-/**
- * Флаг: движок чата успешно инициализирован и сам отправляет
- * 'mindforge:view-change' через switchView(). Аварийный обработчик ниже
- * отправляет событие только при false — иначе вкладки рендерились дважды.
- */
 let chatUiActive = false;
 
-/** Мгновенная переключение видимости вкладок (без сетевых вызовов). */
 function applyViewVisibility(view, nav) {
   if (nav) {
     nav.querySelectorAll('.nav-tab').forEach((t) => {
@@ -134,12 +122,6 @@ function applyViewVisibility(view, nav) {
   }
 }
 
-/**
- * Аварийная привязка нижних вкладок (ДО любых данных): визуальное
- * переключение выполняется всегда, а событие рендера отправляется только
- * если движок чата не активен — иначе событие дублировалось и списки
- * «Проекты» и «Файлы» рендерились дважды.
- */
 function bindBottomNav() {
   const nav = document.getElementById('bottom-nav');
   if (!nav) throw new Error('Элемент #bottom-nav не найден в index.html');
@@ -152,7 +134,6 @@ function bindBottomNav() {
 
     applyViewVisibility(view, nav);
 
-    // Единая точка отправки: при живом chat-ui событие шлёт его switchView().
     if (!chatUiActive) {
       window.dispatchEvent(
         new CustomEvent('mindforge:view-change', { detail: { view } })
@@ -161,7 +142,6 @@ function bindBottomNav() {
   });
 }
 
-/** Привязка переключения 4 комнат (Теоретик / Техник / Доктор / Прямой). */
 function bindRoomTabs() {
   const roomTabs = document.getElementById('room-tabs');
   if (!roomTabs) throw new Error('Элемент #room-tabs не найден в index.html');
@@ -182,7 +162,6 @@ function bindRoomTabs() {
   });
 }
 
-/** Привязка кнопок закреплённой шапки (☰ и открытие/закрытие меню). */
 function bindHeaderButtons() {
   const pairs = [
     [
@@ -208,14 +187,72 @@ function bindHeaderButtons() {
 }
 
 /* =========================================================================
-   3. Сброс зависших статусов и восстановление после аварии
+   3. Перехват системной кнопки «Назад» Android
+   -------------------------------------------------------------------------
+   Порядок поглощения «Назад»: открытое модальное окно → drawer.
+   Если ничего не открыто — обработчик возвращает false, и система
+   ведёт себя штатно (выход из приложения).
+   ========================================================================= */
+
+const MODAL_IDS_IN_CLOSE_ORDER = [
+  'modal-preview',
+  'modal-editor',
+  'modal-crash-recovery',
+  'modal-receipts',
+  'modal-repo-files',
+  'modal-libraries',
+  'modal-codex',
+  'modal-memory-drawer',
+  'modal-mind-constructor',
+  'modal-guide',
+  'modal-drawer'
+];
+
+let backHandlerRegistered = false;
+
+function closeTopModal() {
+  for (const id of MODAL_IDS_IN_CLOSE_ORDER) {
+    const modal = document.getElementById(id);
+    if (modal && !modal.hidden) {
+      modal.hidden = true;
+      return true;
+    }
+  }
+  return false;
+}
+
+function bindBackButton() {
+  if (backHandlerRegistered) return;
+  backHandlerRegistered = true;
+
+  registerBackHandler(() => {
+    // 1. Закрыть верхнее открытое модальное окно
+    if (closeTopModal()) {
+      return true;
+    }
+
+    // 2. Вернуться на вкладку «Чат», если открыта другая
+    const chatView = document.getElementById('view-chat');
+    if (chatView && chatView.hidden) {
+      applyViewVisibility('chat', document.getElementById('bottom-nav'));
+      window.dispatchEvent(
+        new CustomEvent('mindforge:view-change', { detail: { view: 'chat' } })
+      );
+      return true;
+    }
+
+    // Ничего не открыто — не мешаем системному поведению
+    return false;
+  });
+}
+
+/* =========================================================================
+   4. Сброс зависших статусов и восстановление после аварии
    ========================================================================= */
 
 async function clearStaleRunningStates() {
-  // 1. Все сессии с не-idle статусом → 'idle', флаги streaming сняты
   const fixed = await resetStuckStatuses();
 
-  // 2. Восстановление недописанного черновика в активной комнате
   let draftRestored = false;
   try {
     const draft = await checkStreamDraft();
@@ -231,8 +268,6 @@ async function clearStaleRunningStates() {
     toast('Найден недописанный ответ — нажмите «⚡ Дописать с места обрыва»', 'info', 6000);
   }
 
-  // 3. Аварийные «горячие слоты»: если приложение вылетело во время
-  //    стриминга или перед пушем — предлагаем восстановление.
   try {
     await scanCrashSlots();
   } catch (error) {
@@ -247,7 +282,6 @@ async function scanCrashSlots() {
   const chat = getChatState();
   const activeProjectId = chat ? chat.activeProjectId : null;
 
-  // Приоритет — слот активного проекта; иначе первый попавшийся
   const slot =
     slots.find((item) => item.projectId === activeProjectId) || slots[0];
 
@@ -342,7 +376,7 @@ function showCrashRecoveryDialog(slot, totalSlots) {
 }
 
 /* =========================================================================
-   4. Фоновый наблюдатель сборок GitHub Actions
+   5. Фоновый наблюдатель сборок GitHub Actions
    ========================================================================= */
 
 let buildWatcher = null;
@@ -375,7 +409,6 @@ function hideBuildFailurePlate() {
   if (plate) plate.hidden = true;
 }
 
-/** Токен GitHub для активного проекта (из привязанного keyId или активного ключа). */
 async function resolveProjectToken(project) {
   const keyId = (project && project.keyId) || getActiveKeyId();
   if (!keyId) return null;
@@ -387,11 +420,6 @@ async function resolveProjectToken(project) {
   }
 }
 
-/**
- * Запуск (или перезапуск) наблюдателя для активного проекта.
- * Если последний run уже завершён — он становится базовой линией
- * и не триггерит уведомление о старой сборке при старте.
- */
 async function startBuildWatcherForActiveProject() {
   stopBuildWatcher();
 
@@ -457,7 +485,7 @@ async function startBuildWatcherForActiveProject() {
 }
 
 /* =========================================================================
-   5. Сервисные слушатели
+   6. Сервисные слушатели
    ========================================================================= */
 
 function bindServiceListeners() {
@@ -487,7 +515,6 @@ function bindServiceListeners() {
     }
   });
 
-  // Плашка «❌ Сборка упала»: действия
   const toDoctorBtn = document.getElementById('btn-build-to-doctor');
   if (toDoctorBtn) {
     toDoctorBtn.addEventListener('click', async () => {
@@ -505,14 +532,13 @@ function bindServiceListeners() {
     plateClose.addEventListener('click', hideBuildFailurePlate);
   }
 
-  // После каждого успешного коммита перезапускаем наблюдателя сборок
   window.addEventListener('mindforge:commit', () => {
     startBuildWatcherForActiveProject().catch(() => {});
   });
 }
 
 /* =========================================================================
-   6. initApp — главный стартовый цикл
+   7. initApp — главный стартовый цикл
    ========================================================================= */
 
 export async function initApp() {
@@ -522,39 +548,33 @@ export async function initApp() {
   safeBind('Кнопки шапки', bindHeaderButtons);
   safeBind('Меню ☰ и шапка чата', bindDrawerMenu);
 
-  /* ---- Этап 2: инициализация модулей (локальная привязка слушателей) ---- */
-  // Результат инициализации движка чата определяет, кто отправляет
-  // событие 'mindforge:view-change' (см. bindBottomNav выше).
+  /* ---- Этап 2: перехват системной кнопки «Назад» ---- */
+  safeBind('Кнопка «Назад» Android', bindBackButton);
+
+  /* ---- Этап 3: инициализация модулей ---- */
   chatUiActive = safeBind('Движок чата', initChatUI);
   safeBind('Модальные окна (Файлы, Память, Кодекс, Проекты, Превью, Чеки)', initModals);
   safeBind('Мастер-путеводитель', initOnboarding);
   safeBind('Конструктор Умов и настройки', initSettingsUI);
 
-  /* ---- Этап 3: зависшие статусы, черновики и аварийные слоты ---- */
+  /* ---- Этап 4: зависшие статусы, черновики и аварийные слоты ---- */
   try {
     await clearStaleRunningStates();
   } catch (error) {
     console.warn('[MindForge] сброс зависших статусов:', error);
   }
 
-  /* ---- Этап 4: первичное наполнение интерфейса ---- */
+  /* ---- Этап 5: первичное наполнение интерфейса ---- */
   try {
     await refreshAll();
   } catch (error) {
     console.warn('[MindForge] первичная загрузка чата:', error);
   }
 
-  // ВНИМАНИЕ: стартового renderProjectsView() здесь намеренно нет.
-  // Вкладка «Проекты» скрыта при запуске и рендерится при первом открытии
-  // через штатный слушатель 'mindforge:view-change' в modals.js —
-  // ровно один раз. Ранний рендер в скрытый вид давал лишнюю работу
-  // и участвовал в дублях.
-
-  /* ---- Этап 5: сервисные слушатели и наблюдатель сборок ---- */
+  /* ---- Этап 6: сервисные слушатели и наблюдатель сборок ---- */
   safeBind('Сервисные слушатели (online/offline/visibility/коммиты)', bindServiceListeners);
 
   try {
-    // Если сборка сейчас идёт — наблюдаем до её завершения
     await startBuildWatcherForActiveProject();
   } catch {
     /* наблюдатель опционален */
@@ -562,7 +582,6 @@ export async function initApp() {
 
   window.MindForge.appReady = true;
 
-  // Мягкая подсказка первым запуском — только если проект не выбран
   setTimeout(() => {
     try {
       const chat = getChatState();
@@ -580,7 +599,7 @@ export async function initApp() {
 }
 
 /* =========================================================================
-   7. Запуск
+   8. Запуск
    ========================================================================= */
 
 function handleFatalStartup(error) {
