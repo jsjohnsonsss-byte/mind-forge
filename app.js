@@ -1,112 +1,269 @@
 /* =========================================================================
-   app.js — главная точка входа MindForge
+   app.js — главный связующий контроллер MindForge
    -------------------------------------------------------------------------
-   Порядок старта (строго):
-     1. Синхронно, ДО обращения к сети: привязка кликов всех 4 нижних
-        вкладок, меню ☰ и модальных окон.
-     2. Сброс зависших статусов запросов (IndexedDB — локально, не сеть):
-        resetStuckStatuses() переводит оборванные сессии в 'idle'.
-     3. Инициализация настроек и прочих модулей.
+   Порядок запуска (initApp), строго:
+     1. ДО обращения к IndexedDB и сети: обработчики кликов на все 4 нижние
+        вкладки, меню ☰, 4 комнаты и кнопки шапки — каждый блок в независимом
+        try/catch с выводом ошибки в закрываемый красный баннер.
+     2. Сброс зависших статусов запросов (clearStaleRunningStates →
+        resetStuckStatuses) и восстановление недописанных черновиков ответов,
+        если прошлый запрос оборвался при сворачивании приложения.
+     3. Единый рабочий цикл: Конструктор Умов, Паспорт проекта, Корзина
+        контекста с весом файлов, потоковый приём SSE, «⚡ Дописать с места
+        обрыва», проверка синтаксиса JS/JSON до коммита, запись выжимки в .md
+        память, «Книга проекта (PROJECT_CODEX.md)» и ссылка GitHub Pages 🌐.
    ========================================================================= */
 
-import { initChatUI } from './chat-ui.js';
-import { initModals, bindDrawerMenu } from './modals.js';
+import {
+  initChatUI,
+  refreshAll,
+  checkStreamDraft,
+  getChatState
+} from './chat-ui.js';
+
+import {
+  initModals,
+  bindDrawerMenu,
+  renderProjectsView,
+  refreshFilesView
+} from './modals.js';
+
 import { initOnboarding } from './onboarding.js';
 import { initSettingsUI } from './settings-ui.js';
 import { resetStuckStatuses } from './db.js';
 
 /* =========================================================================
-   1. Точка входа
+   1. Защита: независимый try/catch для каждого блока привязки
    ========================================================================= */
 
-function bootstrap() {
-  /* ---- Шаг 1: критическая UI-привязка до любых сетевых вызовов ---- */
+function safeBind(name, fn) {
   try {
-    // 4 нижние вкладки, комнаты, зона ввода, тарифы (синхронная привязка)
-    initChatUI();
+    fn();
+    return true;
   } catch (error) {
-    console.error('[MindForge] ошибка инициализации чата:', error);
+    const detail = error && error.stack ? String(error.stack) : String(error && error.message ? error.message : error);
+    if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
+      window.MindForge.reportFatal(`Сбой запуска блока «${name}»`, detail);
+    } else {
+      console.error(`[MindForge] сбой блока «${name}»`, error);
+    }
+    return false;
   }
+}
 
-  try {
-    // Меню ☰ и пункты выдвижного меню (синхронно)
-    bindDrawerMenu();
-  } catch (error) {
-    console.error('[MindForge] ошибка привязки меню:', error);
-  }
+/** Навешивание обработчиков кликов на 4 нижние вкладки (до любых данных). */
+function bindBottomNav() {
+  const nav = document.getElementById('bottom-nav');
+  if (!nav) throw new Error('Элемент #bottom-nav не найден в index.html');
 
-  try {
-    // Шторка памяти, кодекс, файлы, проекты, кнопки шапки
-    initModals();
-  } catch (error) {
-    console.error('[MindForge] ошибка инициализации модальных окон:', error);
-  }
+  nav.addEventListener('click', (event) => {
+    const tab = event.target.closest('[data-view]');
+    if (!tab) return;
+    const view = tab.getAttribute('data-view');
+    if (!['chat', 'files', 'minds', 'projects'].includes(view)) return;
 
-  try {
-    // Мастер-путеводитель (закрытие модалки + кнопка 🚀 на карточке)
-    initOnboarding();
-  } catch (error) {
-    console.error('[MindForge] ошибка инициализации путеводителя:', error);
-  }
-
-  /* ---- Шаг 2: локальные данные (IndexedDB), не сеть ---- */
-  resetStuckStatuses()
-    .then((fixed) => {
-      if (fixed > 0) {
-        window.MindForge.showToast(
-          `Восстановлено зависших сессий после обрыва: ${fixed}`,
-          'info',
-          4000
-        );
-      }
-    })
-    .catch((error) => {
-      console.warn('[MindForge] не удалось сбросить зависшие статусы:', error);
+    // Мгновенная визуальная реакция без ожидания данных
+    nav.querySelectorAll('.nav-tab').forEach((t) => {
+      const isActive = t === tab || t.getAttribute('data-view') === view;
+      t.classList.toggle('active', isActive);
+      t.setAttribute('aria-selected', isActive ? 'true' : 'false');
     });
 
-  /* ---- Шаг 3: настройки и сервисные слушатели ---- */
-  try {
-    initSettingsUI();
-  } catch (error) {
-    console.error('[MindForge] ошибка инициализации настроек:', error);
+    const viewIds = { chat: 'view-chat', files: 'view-files', minds: 'view-minds', projects: 'view-projects' };
+    for (const [name, id] of Object.entries(viewIds)) {
+      const el = document.getElementById(id);
+      if (el) el.hidden = name !== view;
+    }
+
+    window.dispatchEvent(new CustomEvent('mindforge:view-change', { detail: { view } }));
+  });
+}
+
+/** Привязка переключения 4 комнат (Теоретик / Техник / Доктор / Прямой). */
+function bindRoomTabs() {
+  const roomTabs = document.getElementById('room-tabs');
+  if (!roomTabs) throw new Error('Элемент #room-tabs не найден в index.html');
+
+  roomTabs.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-room]');
+    if (!button) return;
+
+    // Мгновенная визуальная реакция
+    roomTabs.querySelectorAll('.room-tab').forEach((tab) => {
+      const isActive = tab === button;
+      tab.classList.toggle('active', isActive);
+      tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    });
+
+    const room = button.getAttribute('data-room');
+    const doctorPanel = document.getElementById('doctor-evidence-panel');
+    if (doctorPanel) doctorPanel.hidden = room !== 'doctor';
+  });
+}
+
+/** Привязка кнопок закреплённой шапки (🧠 📚 🎛 🌐 и ☰). */
+function bindHeaderButtons() {
+  const pairs = [
+    ['btn-drawer-open', () => {
+      const drawer = document.getElementById('modal-drawer');
+      if (drawer) drawer.hidden = false;
+    }],
+    ['btn-drawer-close', () => {
+      const drawer = document.getElementById('modal-drawer');
+      if (drawer) drawer.hidden = true;
+    }]
+  ];
+
+  for (const [id, handler] of pairs) {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', handler);
   }
-
-  bindServiceListeners();
-
-  window.MindForge.appReady = true;
 }
 
 /* =========================================================================
-   2. Сервисные слушатели (сеть доступность, глобальные ошибки SDK)
+   2. Сброс зависших статусов и восстановление черновиков
+   ========================================================================= */
+
+async function clearStaleRunningStates() {
+  // 1. Все сессии с не-idle статусом → 'idle', флаги streaming сняты
+  const fixed = await resetStuckStatuses();
+
+  // 2. Восстановление недописанных черновиков в активной комнате
+  let draftRestored = false;
+  try {
+    const draft = await checkStreamDraft();
+    draftRestored = Boolean(draft && draft.text);
+  } catch (error) {
+    console.warn('[MindForge] не удалось восстановить черновик:', error);
+  }
+
+  if (fixed > 0) {
+    window.MindForge.showToast(
+      `Восстановлено зависших сессий после обрыва: ${fixed}`,
+      'info',
+      4000
+    );
+  }
+  if (draftRestored) {
+    window.MindForge.showToast(
+      'Найден недописанный ответ — нажмите «⚡ Дописать с места обрыва»',
+      'info',
+      6000
+    );
+  }
+}
+
+/* =========================================================================
+   3. Сервисные слушатели
    ========================================================================= */
 
 function bindServiceListeners() {
-  window.addEventListener('offline', () => {
-    window.MindForge.showToast('Нет соединения с интернетом', 'error', 5000);
-  });
-
   window.addEventListener('online', () => {
     window.MindForge.showToast('Соединение восстановлено', 'success', 3000);
   });
 
-  // Предотвращение случайного ухода со страницы при активном стриме
+  window.addEventListener('offline', () => {
+    window.MindForge.showToast('Нет соединения с интернетом', 'error', 5000);
+  });
+
+  // Защита от случайного ухода при активном стриме
   window.addEventListener('beforeunload', (event) => {
-    if (window.MindForge && window.MindForge.__chatGetState) {
-      const chat = window.MindForge.__chatGetState();
+    try {
+      const chat = getChatState();
       if (chat && chat.streaming) {
         event.preventDefault();
         event.returnValue = '';
       }
+    } catch {
+      /* ignore */
+    }
+  });
+
+  // Возврат из фона: обновляем состояние интерфейса
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshAll().catch(() => {});
     }
   });
 }
 
 /* =========================================================================
-   3. Запуск
+   4. initApp — главный стартовый цикл
+   ========================================================================= */
+
+export async function initApp() {
+  /* ---- Этап 1: критическая UI-привязка ДО IndexedDB и сети ---- */
+  safeBind('Нижние вкладки (Чат, Файлы, Умы и Ключи, Проекты)', bindBottomNav);
+  safeBind('Переключение 4 комнат', bindRoomTabs);
+  safeBind('Кнопки шапки', bindHeaderButtons);
+  safeBind('Меню ☰ и шапка чата', bindDrawerMenu);
+
+  /* ---- Этап 2: инициализация модулей (локальная привязка слушателей) ---- */
+  safeBind('Движок чата', initChatUI);
+  safeBind('Модальные окна (Файлы, Память, Кодекс, Проекты)', initModals);
+  safeBind('Мастер-путеводитель', initOnboarding);
+  safeBind('Конструктор Умов и настройки', initSettingsUI);
+
+  /* ---- Этап 3: зависшие статусы и черновики (IndexedDB, не сеть) ---- */
+  try {
+    await clearStaleRunningStates();
+  } catch (error) {
+    console.warn('[MindForge] сброс зависших статусов:', error);
+  }
+
+  /* ---- Этап 4: первичное наполнение интерфейса ---- */
+  try {
+    await refreshAll();
+  } catch (error) {
+    console.warn('[MindForge] первичная загрузка чата:', error);
+  }
+
+  try {
+    await renderProjectsView();
+  } catch (error) {
+    console.warn('[MindForge] первичный рендер проектов:', error);
+  }
+
+  /* ---- Этап 5: сервисные слушатели ---- */
+  safeBind('Сервисные слушатели (online/offline/visibility)', bindServiceListeners);
+
+  window.MindForge.appReady = true;
+
+  // Мягкая подсказка первым запуском — только если проект не выбран
+  setTimeout(() => {
+    try {
+      const chat = getChatState();
+      if (chat && !chat.activeProjectId) {
+        window.MindForge.showToast(
+          'Добро пожаловать! Нажмите 🚀 на карточке чата, чтобы настроить студию',
+          'info',
+          5000
+        );
+      }
+    } catch {
+      /* ignore */
+    }
+  }, 1500);
+}
+
+/* =========================================================================
+   5. Запуск
    ========================================================================= */
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  document.addEventListener('DOMContentLoaded', () => {
+    initApp().catch((error) => {
+      if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
+        window.MindForge.reportFatal('Критический сбой запуска MindForge', error && error.stack ? error.stack : String(error));
+      }
+      console.error('[MindForge] критический сбой запуска:', error);
+    });
+  }, { once: true });
 } else {
-  bootstrap();
+  initApp().catch((error) => {
+    if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
+      window.MindForge.reportFatal('Критический сбой запуска MindForge', error && error.stack ? error.stack : String(error));
+    }
+    console.error('[MindForge] критический сбой запуска:', error);
+  });
 }
