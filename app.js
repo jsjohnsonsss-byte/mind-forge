@@ -32,11 +32,13 @@ import { initSettingsUI } from './settings-ui.js';
 import {
   resetStuckStatuses,
   listCrashSlots,
-  clearCrashSlot
+  clearCrashSlot,
+  getKeyProfile,
+  getProject,
+  getActiveKeyId
 } from './db.js';
 
 import { createGitHubClient, createBuildWatcher } from './github.js';
-import { getKeyProfile, getProject } from './db.js';
 
 /* =========================================================================
    1. Защита: независимый try/catch для каждого блока привязки
@@ -47,7 +49,10 @@ function safeBind(name, fn) {
     fn();
     return true;
   } catch (error) {
-    const detail = error && error.stack ? String(error.stack) : String(error && error.message ? error.message : error);
+    const detail =
+      error && error.stack
+        ? String(error.stack)
+        : String((error && error.message) || error);
     if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
       window.MindForge.reportFatal(`Сбой запуска блока «${name}»`, detail);
     } else {
@@ -63,6 +68,34 @@ function toast(message, type = 'info', timeout) {
   }
 }
 
+/** Элемент-хелпер для динамических блоков восстановления. */
+function h(tag, attrs = {}, children = []) {
+  const el = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (key === 'class') {
+      el.className = value;
+    } else if (key === 'text') {
+      el.textContent = value;
+    } else if (key.startsWith('on') && typeof value === 'function') {
+      el.addEventListener(key.slice(2).toLowerCase(), value);
+    } else if (value === true) {
+      el.setAttribute(key, '');
+    } else if (value !== false && value !== null && value !== undefined) {
+      el.setAttribute(key, String(value));
+    }
+  }
+  const kids = Array.isArray(children) ? children : [children];
+  for (const kid of kids) {
+    if (kid === null || kid === undefined) continue;
+    if (typeof kid === 'string') {
+      el.appendChild(document.createTextNode(kid));
+    } else {
+      el.appendChild(kid);
+    }
+  }
+  return el;
+}
+
 /** Навешивание обработчиков кликов на 4 нижние вкладки (до любых данных). */
 function bindBottomNav() {
   const nav = document.getElementById('bottom-nav');
@@ -75,18 +108,25 @@ function bindBottomNav() {
     if (!['chat', 'files', 'minds', 'projects'].includes(view)) return;
 
     nav.querySelectorAll('.nav-tab').forEach((t) => {
-      const isActive = t === tab || t.getAttribute('data-view') === view;
+      const isActive = t.getAttribute('data-view') === view;
       t.classList.toggle('active', isActive);
       t.setAttribute('aria-selected', isActive ? 'true' : 'false');
     });
 
-    const viewIds = { chat: 'view-chat', files: 'view-files', minds: 'view-minds', projects: 'view-projects' };
+    const viewIds = {
+      chat: 'view-chat',
+      files: 'view-files',
+      minds: 'view-minds',
+      projects: 'view-projects'
+    };
     for (const [name, id] of Object.entries(viewIds)) {
       const el = document.getElementById(id);
       if (el) el.hidden = name !== view;
     }
 
-    window.dispatchEvent(new CustomEvent('mindforge:view-change', { detail: { view } }));
+    window.dispatchEvent(
+      new CustomEvent('mindforge:view-change', { detail: { view } })
+    );
   });
 }
 
@@ -111,17 +151,23 @@ function bindRoomTabs() {
   });
 }
 
-/** Привязка кнопок закреплённой шапки (☰ и модальные окна). */
+/** Привязка кнопок закреплённой шапки (☰ и открытие/закрытие меню). */
 function bindHeaderButtons() {
   const pairs = [
-    ['btn-drawer-open', () => {
-      const drawer = document.getElementById('modal-drawer');
-      if (drawer) drawer.hidden = false;
-    }],
-    ['btn-drawer-close', () => {
-      const drawer = document.getElementById('modal-drawer');
-      if (drawer) drawer.hidden = true;
-    }]
+    [
+      'btn-drawer-open',
+      () => {
+        const drawer = document.getElementById('modal-drawer');
+        if (drawer) drawer.hidden = false;
+      }
+    ],
+    [
+      'btn-drawer-close',
+      () => {
+        const drawer = document.getElementById('modal-drawer');
+        if (drawer) drawer.hidden = true;
+      }
+    ]
   ];
 
   for (const [id, handler] of pairs) {
@@ -170,6 +216,7 @@ async function scanCrashSlots() {
   const chat = getChatState();
   const activeProjectId = chat ? chat.activeProjectId : null;
 
+  // Приоритет — слот активного проекта; иначе первый попавшийся
   const slot =
     slots.find((item) => item.projectId === activeProjectId) || slots[0];
 
@@ -186,10 +233,12 @@ function showCrashRecoveryDialog(slot, totalSlots) {
   body.innerHTML = '';
 
   const preview = String(slot.text || '');
-  const previewText = preview.length > 400 ? `${preview.slice(0, 400)}…` : preview;
-  const kindLabel = slot.meta && slot.meta.kind === 'push'
-    ? 'перед пушем файлов в GitHub'
-    : 'во время генерации ответа ИИ';
+  const previewText =
+    preview.length > 400 ? `${preview.slice(0, 400)}…` : preview;
+  const kindLabel =
+    slot.meta && slot.meta.kind === 'push'
+      ? 'перед пушем файлов в GitHub'
+      : 'во время генерации ответа ИИ';
 
   body.appendChild(
     h('div', {
@@ -201,14 +250,18 @@ function showCrashRecoveryDialog(slot, totalSlots) {
   body.appendChild(
     h('pre', {
       class: 'doc-content',
-      style: 'white-space:pre-wrap;padding:8px;border:1px solid var(--border-2);border-radius:12px;max-height:34vh;overflow:auto;',
+      style:
+        'white-space:pre-wrap;padding:8px;border:1px solid var(--border-2);border-radius:12px;max-height:34vh;overflow:auto;',
       text: previewText
     })
   );
 
   if (totalSlots > 1) {
     body.appendChild(
-      h('div', { class: 'form-hint', text: `Всего аварийных слотов: ${totalSlots} (по одному на проект).` })
+      h('div', {
+        class: 'form-hint',
+        text: `Всего аварийных слотов: ${totalSlots} (по одному на проект).`
+      })
     );
   }
 
@@ -261,7 +314,6 @@ function showCrashRecoveryDialog(slot, totalSlots) {
    ========================================================================= */
 
 let buildWatcher = null;
-let buildWatcherClient = null;
 
 function stopBuildWatcher() {
   if (buildWatcher) {
@@ -271,7 +323,6 @@ function stopBuildWatcher() {
       /* ignore */
     }
     buildWatcher = null;
-    buildWatcherClient = null;
   }
 }
 
@@ -292,10 +343,22 @@ function hideBuildFailurePlate() {
   if (plate) plate.hidden = true;
 }
 
+/** Токен GitHub для активного проекта (из привязанного keyId или активного ключа). */
+async function resolveProjectToken(project) {
+  const keyId = (project && project.keyId) || getActiveKeyId();
+  if (!keyId) return null;
+  try {
+    const profile = await getKeyProfile(keyId);
+    return profile && profile.githubToken ? profile.githubToken : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Запуск (или перезапуск) наблюдателя для активного проекта.
- * Базовый запуск: если последний run уже завершён — он игнорируется,
- * чтобы не показывать уведомление о старой сборке.
+ * Если последний run уже завершён — он становится базовой линией
+ * и не триггерит уведомление о старой сборке при старте.
  */
 async function startBuildWatcherForActiveProject() {
   stopBuildWatcher();
@@ -312,18 +375,12 @@ async function startBuildWatcherForActiveProject() {
   }
   if (!project || !project.owner || !project.repo) return;
 
-  const keyId = project.keyId || (window.MindForge && null);
-  let token = null;
-  try {
-    const profile = await getKeyProfileForProject(project);
-    token = profile ? profile.githubToken : null;
-  } catch {
-    token = null;
-  }
+  const token = await resolveProjectToken(project);
   if (!token) return;
 
+  let client;
   try {
-    buildWatcherClient = createGitHubClient({
+    client = createGitHubClient({
       token,
       owner: project.owner,
       repo: project.repo,
@@ -333,15 +390,14 @@ async function startBuildWatcherForActiveProject() {
     return;
   }
 
+  // Базовая линия: завершённый старый запуск не должен вызывать уведомление
   let baselineId = null;
   try {
-    const runs = await buildWatcherClient.listWorkflowRuns({
+    const runs = await client.listWorkflowRuns({
       perPage: 1,
       branch: project.branch || 'main'
     });
     const latest = runs && runs[0];
-    // Завершённый старый запуск не должен триггерить уведомление при старте;
-    // незавершённый — наоборот, дождёмся его результата.
     if (latest && latest.status === 'completed') {
       baselineId = latest.id;
     }
@@ -349,7 +405,7 @@ async function startBuildWatcherForActiveProject() {
     baselineId = null;
   }
 
-  buildWatcher = createBuildWatcher(buildWatcherClient, {
+  buildWatcher = createBuildWatcher(client, {
     branch: project.branch || 'main',
     onSuccess: (run) => {
       if (baselineId && run && run.id === baselineId) return;
@@ -366,18 +422,6 @@ async function startBuildWatcherForActiveProject() {
   });
 
   buildWatcher.start();
-}
-
-async function getKeyProfileForProject(project) {
-  const chat = getChatState();
-  const activeKeyId =
-    (project && project.keyId) ||
-    (window.MindForge && typeof window.MindForge.getActiveKeyId === 'function'
-      ? window.MindForge.getActiveKeyId()
-      : null);
-
-  if (!activeKeyId) return null;
-  return getKeyProfile(activeKeyId);
 }
 
 /* =========================================================================
@@ -489,7 +533,11 @@ export async function initApp() {
     try {
       const chat = getChatState();
       if (chat && !chat.activeProjectId) {
-        toast('Добро пожаловать! Нажмите 🚀 на карточке чата, чтобы настроить студию', 'info', 5000);
+        toast(
+          'Добро пожаловать! Нажмите 🚀 на карточке чата, чтобы настроить студию',
+          'info',
+          5000
+        );
       }
     } catch {
       /* ignore */
@@ -501,20 +549,20 @@ export async function initApp() {
    6. Запуск
    ========================================================================= */
 
+function handleFatalStartup(error) {
+  if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
+    window.MindForge.reportFatal(
+      'Критический сбой запуска MindForge',
+      error && error.stack ? error.stack : String(error)
+    );
+  }
+  console.error('[MindForge] критический сбой запуска:', error);
+}
+
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => {
-    initApp().catch((error) => {
-      if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
-        window.MindForge.reportFatal('Критический сбой запуска MindForge', error && error.stack ? error.stack : String(error));
-      }
-      console.error('[MindForge] критический сбой запуска:', error);
-    });
+    initApp().catch(handleFatalStartup);
   }, { once: true });
 } else {
-  initApp().catch((error) => {
-    if (window.MindForge && typeof window.MindForge.reportFatal === 'function') {
-      window.MindForge.reportFatal('Критический сбой запуска MindForge', error && error.stack ? error.stack : String(error));
-    }
-    console.error('[MindForge] критический сбой запуска:', error);
-  });
+  initApp().catch(handleFatalStartup);
 }
