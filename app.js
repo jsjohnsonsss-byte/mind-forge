@@ -5,32 +5,38 @@
      1. ДО обращения к IndexedDB и сети: обработчики кликов на все 4 нижние
         вкладки, меню ☰, 4 комнаты и кнопки шапки — каждый блок в независимом
         try/catch с выводом ошибки в закрываемый красный баннер.
-     2. Сброс зависших статусов запросов (clearStaleRunningStates →
-        resetStuckStatuses) и восстановление недописанных черновиков ответов,
-        если прошлый запрос оборвался при сворачивании приложения.
-     3. Единый рабочий цикл: Конструктор Умов, Паспорт проекта, Корзина
-        контекста с весом файлов, потоковый приём SSE, «⚡ Дописать с места
-        обрыва», проверка синтаксиса JS/JSON до коммита, запись выжимки в .md
-        память, «Книга проекта (PROJECT_CODEX.md)» и ссылка GitHub Pages 🌐.
+     2. Сброс зависших статусов запросов (resetStuckStatuses), восстановление
+        недописанных черновиков (checkStreamDraft) и сканирование аварийных
+        «горячих слотов» (listCrashSlots) с предложением восстановления.
+     3. Фоновый наблюдатель сборок GitHub Actions: после каждого коммита
+        (событие 'mindforge:commit') проверяет статус каждые 12 секунд,
+        ставится на паузу при сворачивании и проверяет при возврате.
+        Успех → тост «✅ Сборка готова!»; падение → плашка
+        «❌ Сборка упала — разобрать у Доктора».
    ========================================================================= */
 
 import {
   initChatUI,
   refreshAll,
   checkStreamDraft,
-  getChatState
+  getChatState,
+  insertTextIntoInput,
+  setChatRoom,
+  openDoctorWithCrashLog
 } from './chat-ui.js';
 
-import {
-  initModals,
-  bindDrawerMenu,
-  renderProjectsView,
-  refreshFilesView
-} from './modals.js';
-
+import { initModals, bindDrawerMenu, renderProjectsView } from './modals.js';
 import { initOnboarding } from './onboarding.js';
 import { initSettingsUI } from './settings-ui.js';
-import { resetStuckStatuses } from './db.js';
+
+import {
+  resetStuckStatuses,
+  listCrashSlots,
+  clearCrashSlot
+} from './db.js';
+
+import { createGitHubClient, createBuildWatcher } from './github.js';
+import { getKeyProfile, getProject } from './db.js';
 
 /* =========================================================================
    1. Защита: независимый try/catch для каждого блока привязки
@@ -51,6 +57,12 @@ function safeBind(name, fn) {
   }
 }
 
+function toast(message, type = 'info', timeout) {
+  if (window.MindForge && typeof window.MindForge.showToast === 'function') {
+    window.MindForge.showToast(message, type, timeout);
+  }
+}
+
 /** Навешивание обработчиков кликов на 4 нижние вкладки (до любых данных). */
 function bindBottomNav() {
   const nav = document.getElementById('bottom-nav');
@@ -62,7 +74,6 @@ function bindBottomNav() {
     const view = tab.getAttribute('data-view');
     if (!['chat', 'files', 'minds', 'projects'].includes(view)) return;
 
-    // Мгновенная визуальная реакция без ожидания данных
     nav.querySelectorAll('.nav-tab').forEach((t) => {
       const isActive = t === tab || t.getAttribute('data-view') === view;
       t.classList.toggle('active', isActive);
@@ -88,7 +99,6 @@ function bindRoomTabs() {
     const button = event.target.closest('[data-room]');
     if (!button) return;
 
-    // Мгновенная визуальная реакция
     roomTabs.querySelectorAll('.room-tab').forEach((tab) => {
       const isActive = tab === button;
       tab.classList.toggle('active', isActive);
@@ -101,7 +111,7 @@ function bindRoomTabs() {
   });
 }
 
-/** Привязка кнопок закреплённой шапки (🧠 📚 🎛 🌐 и ☰). */
+/** Привязка кнопок закреплённой шапки (☰ и модальные окна). */
 function bindHeaderButtons() {
   const pairs = [
     ['btn-drawer-open', () => {
@@ -121,14 +131,14 @@ function bindHeaderButtons() {
 }
 
 /* =========================================================================
-   2. Сброс зависших статусов и восстановление черновиков
+   2. Сброс зависших статусов и восстановление после аварии
    ========================================================================= */
 
 async function clearStaleRunningStates() {
   // 1. Все сессии с не-idle статусом → 'idle', флаги streaming сняты
   const fixed = await resetStuckStatuses();
 
-  // 2. Восстановление недописанных черновиков в активной комнате
+  // 2. Восстановление недописанного черновика в активной комнате
   let draftRestored = false;
   try {
     const draft = await checkStreamDraft();
@@ -138,35 +148,251 @@ async function clearStaleRunningStates() {
   }
 
   if (fixed > 0) {
-    window.MindForge.showToast(
-      `Восстановлено зависших сессий после обрыва: ${fixed}`,
-      'info',
-      4000
-    );
+    toast(`Восстановлено зависших сессий после обрыва: ${fixed}`, 'info', 4000);
   }
   if (draftRestored) {
-    window.MindForge.showToast(
-      'Найден недописанный ответ — нажмите «⚡ Дописать с места обрыва»',
-      'info',
-      6000
+    toast('Найден недописанный ответ — нажмите «⚡ Дописать с места обрыва»', 'info', 6000);
+  }
+
+  // 3. Аварийные «горячие слоты»: если приложение вылетело во время
+  //    стриминга или перед пушем — предлагаем восстановление.
+  try {
+    await scanCrashSlots();
+  } catch (error) {
+    console.warn('[MindForge] сканирование горячих слотов:', error);
+  }
+}
+
+async function scanCrashSlots() {
+  const slots = await listCrashSlots();
+  if (!slots || !slots.length) return;
+
+  const chat = getChatState();
+  const activeProjectId = chat ? chat.activeProjectId : null;
+
+  const slot =
+    slots.find((item) => item.projectId === activeProjectId) || slots[0];
+
+  if (!slot || !slot.text) return;
+
+  showCrashRecoveryDialog(slot, slots.length);
+}
+
+function showCrashRecoveryDialog(slot, totalSlots) {
+  const modal = document.getElementById('modal-crash-recovery');
+  const body = document.getElementById('crash-recovery-body');
+  if (!modal || !body) return;
+
+  body.innerHTML = '';
+
+  const preview = String(slot.text || '');
+  const previewText = preview.length > 400 ? `${preview.slice(0, 400)}…` : preview;
+  const kindLabel = slot.meta && slot.meta.kind === 'push'
+    ? 'перед пушем файлов в GitHub'
+    : 'во время генерации ответа ИИ';
+
+  body.appendChild(
+    h('div', {
+      class: 'form-hint',
+      text: `Найден несохранённый текст (${preview.length} символов) — приложение завершилось ${kindLabel}.`
+    })
+  );
+
+  body.appendChild(
+    h('pre', {
+      class: 'doc-content',
+      style: 'white-space:pre-wrap;padding:8px;border:1px solid var(--border-2);border-radius:12px;max-height:34vh;overflow:auto;',
+      text: previewText
+    })
+  );
+
+  if (totalSlots > 1) {
+    body.appendChild(
+      h('div', { class: 'form-hint', text: `Всего аварийных слотов: ${totalSlots} (по одному на проект).` })
     );
+  }
+
+  const actions = h('div', { class: 'paste-area-row', style: 'margin-top:8px;' });
+
+  const restoreBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-primary',
+    text: '♻️ Восстановить в поле ввода',
+    onclick: async () => {
+      const room = (slot.meta && slot.meta.room) || 'direct';
+      try {
+        await setChatRoom(room);
+      } catch {
+        /* комната может быть недоступна — вставляем в текущую */
+      }
+      insertTextIntoInput(String(slot.text || ''));
+      await clearCrashSlot(slot.projectId).catch(() => {});
+      modal.hidden = true;
+      toast('Несохранённый текст восстановлен в поле ввода', 'success');
+    }
+  });
+  actions.appendChild(restoreBtn);
+
+  const discardBtn = h('button', {
+    type: 'button',
+    class: 'btn btn-danger-soft',
+    text: '🗑 Удалить слот',
+    onclick: async () => {
+      await clearCrashSlot(slot.projectId).catch(() => {});
+      modal.hidden = true;
+      toast('Аварийный слот удалён', 'info');
+    }
+  });
+  actions.appendChild(discardBtn);
+
+  body.appendChild(actions);
+  modal.hidden = false;
+
+  const closeBtn = document.getElementById('btn-crash-close');
+  if (closeBtn) {
+    closeBtn.onclick = () => {
+      modal.hidden = true;
+    };
   }
 }
 
 /* =========================================================================
-   3. Сервисные слушатели
+   3. Фоновый наблюдатель сборок GitHub Actions
+   ========================================================================= */
+
+let buildWatcher = null;
+let buildWatcherClient = null;
+
+function stopBuildWatcher() {
+  if (buildWatcher) {
+    try {
+      buildWatcher.stop();
+    } catch {
+      /* ignore */
+    }
+    buildWatcher = null;
+    buildWatcherClient = null;
+  }
+}
+
+function showBuildFailurePlate(run) {
+  const plate = document.getElementById('build-failure-plate');
+  const textEl = plate ? plate.querySelector('.build-plate-text') : null;
+  if (!plate) return;
+
+  if (textEl) {
+    const title = run && run.display_title ? `: ${run.display_title}` : '';
+    textEl.textContent = `❌ Сборка упала${title} — разобрать у Доктора`;
+  }
+  plate.hidden = false;
+}
+
+function hideBuildFailurePlate() {
+  const plate = document.getElementById('build-failure-plate');
+  if (plate) plate.hidden = true;
+}
+
+/**
+ * Запуск (или перезапуск) наблюдателя для активного проекта.
+ * Базовый запуск: если последний run уже завершён — он игнорируется,
+ * чтобы не показывать уведомление о старой сборке.
+ */
+async function startBuildWatcherForActiveProject() {
+  stopBuildWatcher();
+
+  const chat = getChatState();
+  const projectId = chat ? chat.activeProjectId : null;
+  if (!projectId) return;
+
+  let project;
+  try {
+    project = await getProject(projectId);
+  } catch {
+    return;
+  }
+  if (!project || !project.owner || !project.repo) return;
+
+  const keyId = project.keyId || (window.MindForge && null);
+  let token = null;
+  try {
+    const profile = await getKeyProfileForProject(project);
+    token = profile ? profile.githubToken : null;
+  } catch {
+    token = null;
+  }
+  if (!token) return;
+
+  try {
+    buildWatcherClient = createGitHubClient({
+      token,
+      owner: project.owner,
+      repo: project.repo,
+      branch: project.branch || 'main'
+    });
+  } catch {
+    return;
+  }
+
+  let baselineId = null;
+  try {
+    const runs = await buildWatcherClient.listWorkflowRuns({
+      perPage: 1,
+      branch: project.branch || 'main'
+    });
+    const latest = runs && runs[0];
+    // Завершённый старый запуск не должен триггерить уведомление при старте;
+    // незавершённый — наоборот, дождёмся его результата.
+    if (latest && latest.status === 'completed') {
+      baselineId = latest.id;
+    }
+  } catch {
+    baselineId = null;
+  }
+
+  buildWatcher = createBuildWatcher(buildWatcherClient, {
+    branch: project.branch || 'main',
+    onSuccess: (run) => {
+      if (baselineId && run && run.id === baselineId) return;
+      hideBuildFailurePlate();
+      toast('✅ Сборка готова!', 'success', 5000);
+    },
+    onFailure: (run) => {
+      if (baselineId && run && run.id === baselineId) return;
+      showBuildFailurePlate(run);
+    },
+    onError: () => {
+      /* сетевые ошибки наблюдателя молча игнорируем */
+    }
+  });
+
+  buildWatcher.start();
+}
+
+async function getKeyProfileForProject(project) {
+  const chat = getChatState();
+  const activeKeyId =
+    (project && project.keyId) ||
+    (window.MindForge && typeof window.MindForge.getActiveKeyId === 'function'
+      ? window.MindForge.getActiveKeyId()
+      : null);
+
+  if (!activeKeyId) return null;
+  return getKeyProfile(activeKeyId);
+}
+
+/* =========================================================================
+   4. Сервисные слушатели
    ========================================================================= */
 
 function bindServiceListeners() {
   window.addEventListener('online', () => {
-    window.MindForge.showToast('Соединение восстановлено', 'success', 3000);
+    toast('Соединение восстановлено', 'success', 3000);
   });
 
   window.addEventListener('offline', () => {
-    window.MindForge.showToast('Нет соединения с интернетом', 'error', 5000);
+    toast('Нет соединения с интернетом', 'error', 5000);
   });
 
-  // Защита от случайного ухода при активном стриме
   window.addEventListener('beforeunload', (event) => {
     try {
       const chat = getChatState();
@@ -179,16 +405,38 @@ function bindServiceListeners() {
     }
   });
 
-  // Возврат из фона: обновляем состояние интерфейса
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
       refreshAll().catch(() => {});
     }
   });
+
+  // Плашка «❌ Сборка упала»: действия
+  const toDoctorBtn = document.getElementById('btn-build-to-doctor');
+  if (toDoctorBtn) {
+    toDoctorBtn.addEventListener('click', async () => {
+      hideBuildFailurePlate();
+      try {
+        await openDoctorWithCrashLog();
+      } catch (error) {
+        toast(`Не удалось открыть Доктора: ${error.message}`, 'error');
+      }
+    });
+  }
+
+  const plateClose = document.getElementById('btn-build-plate-close');
+  if (plateClose) {
+    plateClose.addEventListener('click', hideBuildFailurePlate);
+  }
+
+  // После каждого успешного коммита перезапускаем наблюдателя сборок
+  window.addEventListener('mindforge:commit', () => {
+    startBuildWatcherForActiveProject().catch(() => {});
+  });
 }
 
 /* =========================================================================
-   4. initApp — главный стартовый цикл
+   5. initApp — главный стартовый цикл
    ========================================================================= */
 
 export async function initApp() {
@@ -200,11 +448,11 @@ export async function initApp() {
 
   /* ---- Этап 2: инициализация модулей (локальная привязка слушателей) ---- */
   safeBind('Движок чата', initChatUI);
-  safeBind('Модальные окна (Файлы, Память, Кодекс, Проекты)', initModals);
+  safeBind('Модальные окна (Файлы, Память, Кодекс, Проекты, Превью, Чеки)', initModals);
   safeBind('Мастер-путеводитель', initOnboarding);
   safeBind('Конструктор Умов и настройки', initSettingsUI);
 
-  /* ---- Этап 3: зависшие статусы и черновики (IndexedDB, не сеть) ---- */
+  /* ---- Этап 3: зависшие статусы, черновики и аварийные слоты ---- */
   try {
     await clearStaleRunningStates();
   } catch (error) {
@@ -224,8 +472,15 @@ export async function initApp() {
     console.warn('[MindForge] первичный рендер проектов:', error);
   }
 
-  /* ---- Этап 5: сервисные слушатели ---- */
-  safeBind('Сервисные слушатели (online/offline/visibility)', bindServiceListeners);
+  /* ---- Этап 5: сервисные слушатели и наблюдатель сборок ---- */
+  safeBind('Сервисные слушатели (online/offline/visibility/коммиты)', bindServiceListeners);
+
+  try {
+    // Если сборка сейчас идёт — наблюдаем до её завершения
+    await startBuildWatcherForActiveProject();
+  } catch {
+    /* наблюдатель опционален */
+  }
 
   window.MindForge.appReady = true;
 
@@ -234,11 +489,7 @@ export async function initApp() {
     try {
       const chat = getChatState();
       if (chat && !chat.activeProjectId) {
-        window.MindForge.showToast(
-          'Добро пожаловать! Нажмите 🚀 на карточке чата, чтобы настроить студию',
-          'info',
-          5000
-        );
+        toast('Добро пожаловать! Нажмите 🚀 на карточке чата, чтобы настроить студию', 'info', 5000);
       }
     } catch {
       /* ignore */
@@ -247,7 +498,7 @@ export async function initApp() {
 }
 
 /* =========================================================================
-   5. Запуск
+   6. Запуск
    ========================================================================= */
 
 if (document.readyState === 'loading') {
