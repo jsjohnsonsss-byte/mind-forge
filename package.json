@@ -1,0 +1,16 @@
+{
+  "name": "mind-forge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "MindForge — автономная мобильная студия разработки на смартфоне (HTML5, CSS3, Vanilla JS ES6+, Capacitor v6)",
+  "scripts": {
+    "cap:sync": "npx cap sync android",
+    "cap:open": "npx cap open android",
+    "apk:debug": "cd android && chmod +x gradlew && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/cli": "^6.1.2",
+    "@capacitor/android": "^6.1.2"
+  }
+}
